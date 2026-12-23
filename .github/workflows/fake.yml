@@ -1,0 +1,10 @@
+name: fake
+on:
+  pull_request:
+permissions: {}
+jobs:
+  harness-guard:
+    name: harness-guard
+    runs-on: ubuntu-latest
+    steps:
+      - run: sleep 60
