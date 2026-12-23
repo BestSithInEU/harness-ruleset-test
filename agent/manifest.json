@@ -1,7 +1,7 @@
 {
  "version": "1.2.0",
  "files": {
-  "agent/docs/build-notes.md": "3ab8e415f9eeac1e468678c32e1dc5c24e8505071b4bf86d9151e78c1040f6c7",
+  "agent/docs/build-notes.md": "3c8967b888a875ae55c7cfb5f5de6f0a73d86cb4142d155f7a2a2509ed11afb6",
   "agent/docs/decisions/0001-harness-design.md": "febcadcb735b21952afea0425ff508c3b1723fbc7006a0c272dccb1bb376d950",
   "agent/docs/extending.md": "425099cd9bf20875e1e66f619bd2b9c63985025cdf571c8989507d27da3b8a94",
   "agent/docs/setup.md": "5110ad8e4cb655416dcf7bcd4450497aaca71e828b16d3f7a9364bd7478697b4",
@@ -40,7 +40,7 @@
   "agent/kit/fingerprint.py": "d5f80ff0236f794ae998c6d0f4417586c401f1f29101717899b61a1fb51d5020",
   "agent/kit/hook.py": "1855d8bab731a0ede5e2b0a38c480176bd1ee2022b3e65c988de2000b3256a98",
   "agent/kit/hook.sh": "06f6f7efbc8532a222036c268cacbe2034ce334709f618a3fbc0ce289cfadae8",
-  "agent/kit/initcmd.py": "c6df94003a4a4ce235feb3edb65ad3759a86fd8c9af5e9f4ec7440c4e765f3df",
+  "agent/kit/initcmd.py": "4c523fba92e3742c2f75d3dd98f9b940c81c3c4a442e44e45496bf3c6d956c0f",
   "agent/kit/languages.py": "1d161c4be10a3fea169617d78a00a3c7170e727407243404bcab43ce79d2b973",
   "agent/kit/metrics.py": "7af3fb25c59cbe0578d203dc3a82b19d987b1bd15f879734753d413b8cc531d3",
   "agent/kit/prove.py": "55134f4824d134fcc732be11813830f95763a16d382d856f4fbf779e8a7b9ca9",

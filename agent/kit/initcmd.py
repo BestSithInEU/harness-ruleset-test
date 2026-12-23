@@ -30,8 +30,9 @@ SKIPPED_NAMES = {"__pycache__", ".DS_Store", "Thumbs.db"}
 # with the harness. `init --preset` may replace that file without --force.
 # Update it when the shipped default changes; test_init.py checks it. Add the
 # replaced value to OLD_DEFAULT_SHA256: some repositories still hold that file.
-SHIPPED_DEFAULT_SHA256 = "5e45e7e61670f0bdac5dcedb5728918544e62ba27166e681cf5397d65f4c4f59"
+SHIPPED_DEFAULT_SHA256 = "05d28e352577b6260885d22be0c8dcb33f50e1eb37a7798cc265483ad69643a5"
 OLD_DEFAULT_SHA256 = {
+    "5e45e7e61670f0bdac5dcedb5728918544e62ba27166e681cf5397d65f4c4f59",
     "22bffa25a18c8a90db348613f50ad9a32b0f4b7c393ef4b191f16a8eb291f72e",
     "0f723cf3cddb0c8abe5748e5c0039e1e2885d1a7249ddcbfc10b0376b7b59c65",
 }

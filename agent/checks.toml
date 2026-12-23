@@ -47,7 +47,7 @@ assertion_patterns = []     # e.g. ['\bexpect_that\(']
 
 [[check]]
 name = "kit-tests"
-tier = "fast"
+tier = "full" # too slow for the stop hook, and agent/ always differs right after an install
 run = "uv run --no-cache --no-project --python 3.13 agent/kit/run_tests.py"
 fix = "A harness test failed. If you did not change agent/, report it and stop: people own that folder. Do not delete or skip the test."
 timeout_seconds = 300

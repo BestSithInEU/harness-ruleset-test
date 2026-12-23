@@ -392,9 +392,9 @@ showed that uv cannot write its cache there and that `--no-cache` solves it.
   in the first one after it had passed.
 - A check that writes into a folder behind a link makes the tree unstable. List the link in
   `settings.fingerprint_exclude`.
-- The kit's tests take over four minutes one after the other. `agent/kit/run_tests.py` runs
-  the files side by side, in about a minute on a busy 16-core machine. The default registry runs
-  them only when `agent/` changes, within a 120 second budget.
+- The kit's tests take over four minutes one after the other, and one to two with
+  `agent/kit/run_tests.py`, which runs the files side by side. So the default registry has them
+  in the full tier, and only when `agent/` changes. The presets do not run them.
 - `ruleset.json` needs an approval from someone other than the last person to push. For one
   person there is `ruleset-solo.json`.
 
