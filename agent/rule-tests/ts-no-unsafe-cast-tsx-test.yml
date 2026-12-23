@@ -1,0 +1,21 @@
+id: ts-no-unsafe-cast-tsx
+valid:
+  - |
+    const x = value as const;
+  - |
+    const x = value as User;
+  - |
+    const x = value as unknown;
+  - |
+    const x: unknown = JSON.parse(s);
+  - |
+    const s = "cast as any";
+invalid:
+  - |
+    const x = value as any;
+  - |
+    (window as any).foo = 1;
+  - |
+    const x = value as any[];
+  - |
+    const x = value as unknown as User;

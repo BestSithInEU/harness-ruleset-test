@@ -1,0 +1,37 @@
+id: csharp-pragma-disable-needs-restore
+valid:
+  - |
+    class C {
+    #pragma warning disable CA1822 // called by reflection
+      void M() { }
+    #pragma warning restore CA1822
+    }
+  - |
+    #pragma warning restore CS0168
+    class C { }
+  - |
+    #pragma checksum "a.cs" "{406EA660-64CF-4C82-B6F0-42D48172A799}" "ab"
+    class C { }
+  - |
+    class C {
+      void M() {
+    #pragma warning disable CS0618
+        Old();
+    #pragma warning restore CS0618
+      }
+    }
+invalid:
+  - |
+    #pragma warning disable CS0168
+    class C { }
+  - |
+    class C {
+      void M() {
+    #pragma warning disable CS0618
+        Old();
+      }
+    }
+  - |
+    #pragma warning disable
+    class C { }
+    #pragma warning restore

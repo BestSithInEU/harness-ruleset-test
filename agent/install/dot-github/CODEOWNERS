@@ -1,0 +1,78 @@
+# Replace @your-org/devs and @your-org/harness-owners with real teams that have
+# write access; GitHub ignores owners it cannot resolve. The last match wins.
+# These rules bind only when the ruleset requires code owner review.
+
+*                 @your-org/devs
+
+# The harness decides what "done" means, so people review every change to it.
+/agent/           @your-org/harness-owners
+/.claude/         @your-org/harness-owners
+/.codex/          @your-org/harness-owners
+/.agents/         @your-org/harness-owners
+/.github/         @your-org/harness-owners
+/.devcontainer/   @your-org/harness-owners
+/AGENTS.md        @your-org/harness-owners
+/CLAUDE.md        @your-org/harness-owners
+/REVIEW.md        @your-org/harness-owners
+/mise.toml        @your-org/harness-owners
+/mise.lock        @your-org/harness-owners
+
+# These files can switch off or relax lint, type, build and test checks. Delete the
+# lines for languages you do not use. A name without a slash matches in any folder.
+# package.json, Cargo.toml and vite.config.* also change for ordinary reasons: if that
+# is too much review for you, delete those lines knowing what they protect.
+# If you add a tool's settings here, add them to protected_paths in agent/checks.toml.
+.editorconfig             @your-org/harness-owners
+
+# Python
+pyproject.toml            @your-org/harness-owners
+setup.cfg                 @your-org/harness-owners
+ruff.toml                 @your-org/harness-owners
+.ruff.toml                @your-org/harness-owners
+pyrightconfig.json        @your-org/harness-owners
+.importlinter             @your-org/harness-owners
+importlinter.toml         @your-org/harness-owners
+pytest.ini                @your-org/harness-owners
+.pytest.ini               @your-org/harness-owners
+pytest.toml               @your-org/harness-owners
+.pytest.toml              @your-org/harness-owners
+tox.ini                   @your-org/harness-owners
+
+# Rust
+Cargo.toml                @your-org/harness-owners
+clippy.toml               @your-org/harness-owners
+.clippy.toml              @your-org/harness-owners
+rustfmt.toml              @your-org/harness-owners
+.rustfmt.toml             @your-org/harness-owners
+deny.toml                 @your-org/harness-owners
+.deny.toml                @your-org/harness-owners
+.cargo/                   @your-org/harness-owners
+/.config/nextest.toml     @your-org/harness-owners
+
+# TypeScript
+package.json              @your-org/harness-owners
+tsconfig*.json            @your-org/harness-owners
+eslint.config.*           @your-org/harness-owners
+.prettierrc*              @your-org/harness-owners
+prettier.config.*         @your-org/harness-owners
+.prettierignore           @your-org/harness-owners
+vite.config.*             @your-org/harness-owners
+vitest.config.*           @your-org/harness-owners
+vitest.workspace.*        @your-org/harness-owners
+.dependency-cruiser.*     @your-org/harness-owners
+.dependency-cruiser-known-violations.json @your-org/harness-owners
+stryker.config.*          @your-org/harness-owners
+knip.*                    @your-org/harness-owners
+
+# Tests that people own: the folders in `acceptance_paths` in agent/checks.toml
+# /acceptance/    @your-org/harness-owners
+
+# TLA+ (the `tla` pack): what must hold
+/specs/**/MC*             @your-org/harness-owners
+
+# .NET
+Directory.Build.props     @your-org/harness-owners
+Directory.Build.targets   @your-org/harness-owners
+Directory.Build.rsp       @your-org/harness-owners
+.globalconfig             @your-org/harness-owners
+stryker-config.json       @your-org/harness-owners

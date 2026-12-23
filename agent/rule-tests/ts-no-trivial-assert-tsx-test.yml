@@ -1,0 +1,15 @@
+id: ts-no-trivial-assert-tsx
+valid:
+  - |
+    expect(result).toBe(true);
+  - |
+    expect(true).toBe(result);
+  - |
+    expect(f(true)).toBe(true);
+invalid:
+  - |
+    expect(true).toBe(true);
+  - |
+    expect(true).toBeTruthy();
+  - |
+    expect(1).toBe(1);

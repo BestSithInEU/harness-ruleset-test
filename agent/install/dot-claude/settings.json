@@ -1,0 +1,106 @@
+{
+  "permissions": {
+    "deny": [
+      "Edit(/agent/**)",
+      "Edit(/.claude/settings*.json)",
+      "Edit(/.claude/*.md)",
+      "Edit(/.claude/agents/**)",
+      "Edit(/.claude/commands/**)",
+      "Edit(/.claude/hooks/**)",
+      "Edit(/.claude/output-styles/**)",
+      "Edit(/.claude/rules/**)",
+      "Edit(/.claude/skills/**)",
+      "Edit(/.codex/**)",
+      "Edit(/.agents/**)",
+      "Edit(/.github/workflows/**)",
+      "Edit(/sgconfig.yml)",
+      "Edit(/mise.toml)",
+      "Edit(/.agent-state/evidence/**)",
+      "Edit(/.agent-state/hook/**)",
+      "Read(**/.env)"
+    ]
+  },
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PROJECT_DIR}/agent/kit/hook.sh\" stop claude || uv run --no-cache --no-project --python 3.13 \"${CLAUDE_PROJECT_DIR}/agent/kit/cli.py\" hook stop --agent claude || exit 1",
+            "timeout": 300
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PROJECT_DIR}/agent/kit/hook.sh\" pretool claude || uv run --no-cache --no-project --python 3.13 \"${CLAUDE_PROJECT_DIR}/agent/kit/cli.py\" hook pretool --agent claude || exit 1",
+            "timeout": 30,
+            "onFailure": "block"
+          }
+        ]
+      },
+      {
+        "matcher": "mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PROJECT_DIR}/agent/kit/hook.sh\" pretool claude || uv run --no-cache --no-project --python 3.13 \"${CLAUDE_PROJECT_DIR}/agent/kit/cli.py\" hook pretool --agent claude || exit 1",
+            "timeout": 30
+          }
+        ]
+      },
+      {
+        "matcher": "Bash|PowerShell|Monitor",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PROJECT_DIR}/agent/kit/hook.sh\" shell-before claude || uv run --no-cache --no-project --python 3.13 \"${CLAUDE_PROJECT_DIR}/agent/kit/cli.py\" hook shell-before --agent claude || exit 1",
+            "timeout": 30,
+            "onFailure": "continue"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash|PowerShell|Monitor",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PROJECT_DIR}/agent/kit/hook.sh\" shell-after claude || uv run --no-cache --no-project --python 3.13 \"${CLAUDE_PROJECT_DIR}/agent/kit/cli.py\" hook shell-after --agent claude || exit 1",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "Bash|PowerShell|Monitor",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PROJECT_DIR}/agent/kit/hook.sh\" shell-after claude || uv run --no-cache --no-project --python 3.13 \"${CLAUDE_PROJECT_DIR}/agent/kit/cli.py\" hook shell-after --agent claude || exit 1",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PROJECT_DIR}/agent/kit/hook.sh\" session-start claude || uv run --no-cache --no-project --python 3.13 \"${CLAUDE_PROJECT_DIR}/agent/kit/cli.py\" hook session-start --agent claude || exit 1",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

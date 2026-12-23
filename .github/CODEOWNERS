@@ -1,0 +1,78 @@
+# Replace @BestSithInEU and @BestSithInEU with real teams that have
+# write access; GitHub ignores owners it cannot resolve. The last match wins.
+# These rules bind only when the ruleset requires code owner review.
+
+*                 @BestSithInEU
+
+# The harness decides what "done" means, so people review every change to it.
+/agent/           @BestSithInEU
+/.claude/         @BestSithInEU
+/.codex/          @BestSithInEU
+/.agents/         @BestSithInEU
+/.github/         @BestSithInEU
+/.devcontainer/   @BestSithInEU
+/AGENTS.md        @BestSithInEU
+/CLAUDE.md        @BestSithInEU
+/REVIEW.md        @BestSithInEU
+/mise.toml        @BestSithInEU
+/mise.lock        @BestSithInEU
+
+# These files can switch off or relax lint, type, build and test checks. Delete the
+# lines for languages you do not use. A name without a slash matches in any folder.
+# package.json, Cargo.toml and vite.config.* also change for ordinary reasons: if that
+# is too much review for you, delete those lines knowing what they protect.
+# If you add a tool's settings here, add them to protected_paths in agent/checks.toml.
+.editorconfig             @BestSithInEU
+
+# Python
+pyproject.toml            @BestSithInEU
+setup.cfg                 @BestSithInEU
+ruff.toml                 @BestSithInEU
+.ruff.toml                @BestSithInEU
+pyrightconfig.json        @BestSithInEU
+.importlinter             @BestSithInEU
+importlinter.toml         @BestSithInEU
+pytest.ini                @BestSithInEU
+.pytest.ini               @BestSithInEU
+pytest.toml               @BestSithInEU
+.pytest.toml              @BestSithInEU
+tox.ini                   @BestSithInEU
+
+# Rust
+Cargo.toml                @BestSithInEU
+clippy.toml               @BestSithInEU
+.clippy.toml              @BestSithInEU
+rustfmt.toml              @BestSithInEU
+.rustfmt.toml             @BestSithInEU
+deny.toml                 @BestSithInEU
+.deny.toml                @BestSithInEU
+.cargo/                   @BestSithInEU
+/.config/nextest.toml     @BestSithInEU
+
+# TypeScript
+package.json              @BestSithInEU
+tsconfig*.json            @BestSithInEU
+eslint.config.*           @BestSithInEU
+.prettierrc*              @BestSithInEU
+prettier.config.*         @BestSithInEU
+.prettierignore           @BestSithInEU
+vite.config.*             @BestSithInEU
+vitest.config.*           @BestSithInEU
+vitest.workspace.*        @BestSithInEU
+.dependency-cruiser.*     @BestSithInEU
+.dependency-cruiser-known-violations.json @BestSithInEU
+stryker.config.*          @BestSithInEU
+knip.*                    @BestSithInEU
+
+# Tests that people own: the folders in `acceptance_paths` in agent/checks.toml
+# /acceptance/    @BestSithInEU
+
+# TLA+ (the `tla` pack): what must hold
+/specs/**/MC*             @BestSithInEU
+
+# .NET
+Directory.Build.props     @BestSithInEU
+Directory.Build.targets   @BestSithInEU
+Directory.Build.rsp       @BestSithInEU
+.globalconfig             @BestSithInEU
+stryker-config.json       @BestSithInEU

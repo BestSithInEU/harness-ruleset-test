@@ -1,0 +1,229 @@
+# TypeScript preset. Install it with:
+#   uv run --no-cache --no-project --python 3.13 agent/kit/cli.py init --preset typescript
+# Then work through the setup notes below.
+#
+# Keys of a [[check]] (unknown keys are errors): name; tier ("fast" runs on every
+# stop, "full" adds slower checks and runs in CI); run (a string runs through the
+# shell); fix (told to the agent); blocking (false = report only); enabled; paths
+# (run only when a changed file matches a glob); rewrites (tracked files that it writes
+# again with the same content); timeout_seconds.
+#
+# Checks marked `blocking = false` need a tool or some setup that you may not
+# have yet. Make them blocking once they pass.
+#
+# Setup
+#
+# 1. TypeScript 7 is the current compiler, but typescript-eslint still needs
+#    TypeScript 6. Install both, so that `tsc` is version 7 and tools that import
+#    "typescript" get version 6. In package.json:
+#
+#      "devDependencies": {
+#        "@typescript/native": "npm:typescript@^7.0.2",
+#        "typescript": "npm:@typescript/typescript6@^6.0.2"
+#      }
+#
+#    `npx --no-install tsc --version` must print 7.x. Tell knip to ignore
+#    "@typescript/native" (ignoreDependencies), because no file imports it.
+#    Set "strict": true in tsconfig.json, or in each project it references.
+#
+# 2. Tools:
+#      npm i -D eslint @eslint/js typescript-eslint prettier vitest fast-check \
+#        dependency-cruiser knip @stryker-mutator/core @stryker-mutator/vitest-runner
+#
+# 3. .gitignore: node_modules/ dist/ reports/ .stryker-tmp/ *.tsbuildinfo
+#    .prettierignore, one per line, so that Prettier leaves the harness files alone:
+#      agent/ .claude/ .codex/ .github/ .devcontainer/ AGENTS.md CLAUDE.md REVIEW.md
+#      .dependency-cruiser-known-violations.json
+#    (The commands below leave out agent/ by themselves.)
+#    ESLint `ignores`: "agent/**", ".claude/**", "dist/**", "reports/**", ".stryker-tmp/**"
+#    Vitest `exclude`: [...configDefaults.exclude, ".claude/**"]
+#    (Claude keeps worktrees in .claude/, with other copies of your code and tests.)
+# 4. For property tests, use fast-check. They run with the other tests.
+#
+# Keep `--no-install`. Without it, npx downloads a package named after the
+# command when the tool is missing, and that is often someone else's package:
+# dependency-cruiser provides `depcruise`, but npm also has a "depcruise".
+version = 1
+
+[settings]
+max_hook_rounds = 3
+# The agent would kill the stop hook after 300 seconds (the timeout in
+# .claude/settings.json and .codex/hooks.json). So it answers 10 seconds before
+# that, and work that is not checked by then ends as UNVERIFIED.
+# Keep fast_timeout_seconds at least 30 below that, or raise both timeouts too.
+fast_timeout_seconds = 120
+check_timeout_seconds = 600
+base_ref = "origin/main" # your default branch; the commands below name it too
+# An agent may not edit these. They include the files that relax the checks.
+# `**/` means in any folder: most tools also read a settings file next to the code, and it
+# wins over the one in the root.
+# If agents add packages to a monorepo often, "tsconfig*.json" without `**/` lets them write
+# the tsconfig of a package. They can then also loosen it, and only code owners notice.
+protected_paths = [
+    "agent/",
+    ".claude/",
+    ".codex/",
+    ".agents/",
+    ".github/workflows/",
+    "mise.toml",
+    "**/tsconfig*.json",
+    "**/eslint.config.*",
+    "**/.prettierrc*",
+    "**/prettier.config.*",
+    "**/.prettierignore",
+    "**/vitest.config.*",
+    "**/vitest.workspace.*",
+    "**/.dependency-cruiser.*",
+    "**/.dependency-cruiser-known-violations.json",
+    "**/stryker.config.*",
+    "**/knip.*",
+]
+test_globs = [
+    "tests/**",
+    "test/**",
+    "**/__tests__/**",
+    "**/*.test.*",
+    "**/*.spec.*",
+]
+# Files the tools below write. Put them in .gitignore too: a check that changes
+# a tracked or unignored file makes the run "unverified".
+fingerprint_exclude = [
+    "reports/**",
+    ".stryker-tmp/**",
+    "**/*.tsbuildinfo",
+]
+# Tests that people own, for example ["acceptance/"]. Agents may run them, not edit them.
+acceptance_paths = []
+# GitHub logins of people who may approve a change to protected files, for example
+# ["alice"]. Never an agent's. harness-guard.yml reads the list on the default branch.
+approvers = []
+# For `cli.py prove`; {files} stands for the changed test files.
+test_command = "npx --no-install vitest run {files}"
+# What a fresh copy or worktree needs first, for example "npm ci".
+worktree_setup = ""
+# These have to exist, be filled in and be looked at every so many days. The `docs`
+# check says how. `docs_follow`: if a file on the left changes, so must the document.
+required_docs = ["AGENTS.md", "REVIEW.md", "ARCHITECTURE.md", ".github/ISSUE_TEMPLATE/agent-task.md"]
+docs_max_age_days = 90
+docs_follow = [".dependency-cruiser.* -> ARCHITECTURE.md"]
+
+# --- fast tier: runs every time the agent stops ---
+
+# Keep -b. A root tsconfig.json with `"files": []` and `references` (Vite's default)
+# makes plain `tsc --noEmit` check no files at all and pass; -b checks every
+# referenced project, and works without references too. --force ignores results
+# from earlier builds. Needs TypeScript 5.6 or newer; writes only .tsbuildinfo files.
+# Error TS6310 means that a project with files of its own references another one.
+# TypeScript must write output for those: use `npx --no-install tsc -b --force`
+# here, and put each outDir in .gitignore.
+[[check]]
+name = "types"
+tier = "fast"
+run = "npx --no-install tsc -b --noEmit --force"
+fix = "Correct the type at its source, or narrow the value with a check. Do not use `any`, `as`, `!` or @ts-ignore to silence an error, and do not loosen a tsconfig file. For error TS6310, stop and ask a person to change this check's command."
+
+[[check]]
+name = "lint"
+tier = "fast"
+run = 'npx --no-install eslint . --max-warnings 0 --ignore-pattern "agent/**"'
+fix = "Run `npx --no-install eslint . --fix --ignore-pattern 'agent/**'`, then fix the rest by hand. Do not add eslint-disable comments or change the ESLint config."
+
+[[check]]
+name = "format"
+tier = "fast"
+run = 'npx --no-install prettier . "!agent/**" --check'
+fix = "Run `npx --no-install prettier . '!agent/**' --write`. Do not add prettier-ignore comments."
+
+# Runs the tests that import a changed file. It misses tests that reach a file in
+# another way (fixtures, generated code); the full tier runs them all.
+[[check]]
+name = "affected-tests"
+tier = "fast"
+run = "npx --no-install vitest run --changed origin/main --passWithNoTests"
+fix = "Read the assertion and fix the code it covers. Change the test only if the brief changed the behaviour. Do not delete it, use .skip or .only, loosen the assertion, or update a snapshot you have not read."
+
+[[check]]
+name = "tamper"
+tier = "fast"
+run = "uv run --no-cache --no-project --python 3.13 agent/kit/cli.py tamper"
+fix = "Restore the tests and fix the code they cover. If the change is intended, stop and ask a person to approve it in agent/tamper-allow.toml. Do not edit that file or disguise the change."
+
+[[check]]
+name = "docs" # AGENTS.md, REVIEW.md, ARCHITECTURE.md, issue and pull request templates
+tier = "fast"
+run = "uv run --no-cache --no-project --python 3.13 agent/kit/cli.py docs"
+fix = "Missing document or map out of step: run `uv run --no-cache --no-project --python 3.13 agent/kit/cli.py docs --write`, then replace each TODO with what is true in the code. Named thing is gone: correct that line. Overdue, or its subject changed: read the document against the code, correct it, then run the same with `docs --checked FILE`. Do not run that without reading. Do not change what a rule demands: propose that to the user."
+
+# --- full tier: runs in CI and before a pull request ---
+
+[[check]]
+name = "tests"
+tier = "full"
+run = "npx --no-install vitest run"
+fix = "Read the assertion and fix the code it covers. Change the test only if the brief changed the behaviour. Do not delete it, use .skip or .only, loosen the assertion, or update a snapshot you have not read."
+
+# Needs .dependency-cruiser.cjs: `npx --no-install depcruise --init` (rename the
+# file if it ends in .js), then add your own `forbidden` rules. Next, list the violations you have today; only new
+# ones fail then (see agent/docs/structure.md). Then make it blocking.
+#   npx --no-install depcruise src --config .dependency-cruiser.cjs \
+#     --output-type baseline --output-to .dependency-cruiser-known-violations.json
+[[check]]
+name = "import-boundaries"
+tier = "full"
+blocking = false
+run = "npx --no-install depcruise src --config .dependency-cruiser.cjs --ignore-known"
+fix = "Remove the import that crosses the boundary: move the code to the layer that may use it, or pass the dependency in. Do not edit the rules or add to the known violations. After you removed one, run: npx --no-install depcruise src --config .dependency-cruiser.cjs --baseline --baseline-mode shrink-only. If you only moved files, ask a person to record the list again."
+
+# Exit codes: 1 issues found, 2 knip itself failed.
+[[check]]
+name = "dead-code"
+tier = "full"
+blocking = false
+run = "npx --no-install knip"
+fix = "Delete the unused files, exports and dependencies you added. If something is used in a way knip cannot see, say so; do not add it to knip's ignore list."
+
+# Retests only what changed since the last run, using
+# reports/stryker-incremental.json. CI starts without that file and so runs
+# everything, unless you cache it.
+# Set "thresholds": { "break": 60 } (your number) in stryker.config.json, or this
+# passes however many mutants survive.
+[[check]]
+name = "mutation"
+tier = "full"
+blocking = false
+run = "npx --no-install stryker run --incremental"
+timeout_seconds = 1800
+fix = "Each surviving mutant is a change to your code that no test noticed. Add an assertion that fails for it. Do not add `// Stryker disable` comments or lower the threshold."
+
+# For published packages. Install @microsoft/api-extractor, run
+# `npx --no-install api-extractor init`, commit the API report, then enable it.
+# It needs built .d.ts files, so build first. It fails when the public API no
+# longer matches the committed report. To check packaging only, use
+# @arethetypeswrong/cli instead: `npx --no-install attw --pack .`
+[[check]]
+name = "api-compatibility"
+tier = "full"
+enabled = false
+blocking = false
+run = "npx --no-install api-extractor run"
+fix = "The public API changed. If that was not asked for, restore it. If it was, build, run `npx --no-install api-extractor run --local`, commit the new report and say in the pull request whether it is breaking."
+
+# Runs the tests this branch changed in a temporary copy, with and without the rest of the
+# change. A test that passes without it says nothing about it. Enable it when `test_command`
+# works in a fresh copy (see `worktree_setup`). Keep it non-blocking: a refactoring, or a new
+# test of old code, fails it with good reason.
+[[check]]
+name = "prove"
+tier = "full"
+enabled = false
+blocking = false
+run = "uv run --no-cache --no-project --python 3.13 agent/kit/cli.py prove"
+timeout_seconds = 1800
+fix = "NOT PROVED: a changed test should fail without your change. Assert what the change does, not only that it runs. For a refactoring, or a test of old behaviour, say in the pull request that this is why. Could not be judged: make the tests pass first."
+
+[[check]]
+name = "ast-grep-scan" # house rules in agent/rules/
+tier = "full"
+blocking = false       # make it true once ast-grep is installed for everyone
+run = 'ast-grep scan -c agent/sgconfig.yml --globs "!agent/**"' # your code, not the harness
+fix = "Follow the note printed under each finding. Do not add an ast-grep-ignore comment or edit agent/rules/."

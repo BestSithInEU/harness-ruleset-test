@@ -1,0 +1,3 @@
+.agent-state/
+.claude/worktrees/
+__pycache__/

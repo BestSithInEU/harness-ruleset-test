@@ -1,0 +1,13 @@
+# Clippy has this only as the opt-in lint unused_result_ok.
+id: rust-no-discarded-ok
+language: Rust
+severity: error
+message: "`.ok();` as a statement silences the unused-Result warning and hides the error."
+note: >-
+  Use `?`, or match on the Result and handle the error. Do not swap this for
+  `let _ = ...`, which hides the same error.
+rule:
+  kind: expression_statement
+  has:
+    kind: call_expression
+    pattern: $RESULT.ok()

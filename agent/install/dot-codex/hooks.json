@@ -1,0 +1,65 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"$(git rev-parse --show-toplevel)/agent/kit/hook.sh\" stop codex || uv run --no-cache --no-project --python 3.13 \"$(git rev-parse --show-toplevel)/agent/kit/cli.py\" hook stop --agent codex || exit 1",
+            "commandWindows": "for /f \"delims=\" %i in ('git rev-parse --show-toplevel') do @(uv run --no-cache --no-project --python 3.13 \"%i/agent/kit/cli.py\" hook stop --agent codex || py -3 \"%i/agent/kit/cli.py\" hook stop --agent codex || exit 1)",
+            "timeout": 300
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "apply_patch|Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"$(git rev-parse --show-toplevel)/agent/kit/hook.sh\" pretool codex || uv run --no-cache --no-project --python 3.13 \"$(git rev-parse --show-toplevel)/agent/kit/cli.py\" hook pretool --agent codex || exit 1",
+            "commandWindows": "for /f \"delims=\" %i in ('git rev-parse --show-toplevel') do @(uv run --no-cache --no-project --python 3.13 \"%i/agent/kit/cli.py\" hook pretool --agent codex || py -3 \"%i/agent/kit/cli.py\" hook pretool --agent codex || exit 1)",
+            "timeout": 30,
+            "onFailure": "block"
+          }
+        ]
+      },
+      {
+        "matcher": "^mcp__",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"$(git rev-parse --show-toplevel)/agent/kit/hook.sh\" pretool codex || uv run --no-cache --no-project --python 3.13 \"$(git rev-parse --show-toplevel)/agent/kit/cli.py\" hook pretool --agent codex || exit 1",
+            "commandWindows": "for /f \"delims=\" %i in ('git rev-parse --show-toplevel') do @(uv run --no-cache --no-project --python 3.13 \"%i/agent/kit/cli.py\" hook pretool --agent codex || py -3 \"%i/agent/kit/cli.py\" hook pretool --agent codex || exit 1)",
+            "timeout": 30
+          }
+        ]
+      },
+      {
+        "matcher": "^Bash$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"$(git rev-parse --show-toplevel)/agent/kit/hook.sh\" shell-before codex || uv run --no-cache --no-project --python 3.13 \"$(git rev-parse --show-toplevel)/agent/kit/cli.py\" hook shell-before --agent codex || exit 1",
+            "commandWindows": "for /f \"delims=\" %i in ('git rev-parse --show-toplevel') do @(uv run --no-cache --no-project --python 3.13 \"%i/agent/kit/cli.py\" hook shell-before --agent codex || py -3 \"%i/agent/kit/cli.py\" hook shell-before --agent codex || exit 1)",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^Bash$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"$(git rev-parse --show-toplevel)/agent/kit/hook.sh\" shell-after codex || uv run --no-cache --no-project --python 3.13 \"$(git rev-parse --show-toplevel)/agent/kit/cli.py\" hook shell-after --agent codex || exit 1",
+            "commandWindows": "for /f \"delims=\" %i in ('git rev-parse --show-toplevel') do @(uv run --no-cache --no-project --python 3.13 \"%i/agent/kit/cli.py\" hook shell-after --agent codex || py -3 \"%i/agent/kit/cli.py\" hook shell-after --agent codex || exit 1)",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

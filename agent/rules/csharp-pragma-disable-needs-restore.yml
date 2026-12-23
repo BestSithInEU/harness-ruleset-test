@@ -1,0 +1,23 @@
+# Limit: any restore in the file satisfies the second case; codes are not paired up.
+id: csharp-pragma-disable-needs-restore
+language: CSharp
+severity: error
+message: "This `#pragma warning disable` is not limited to one warning and one place."
+note: >-
+  Fix the warning. If it is a false positive, disable that one code just before
+  the line, give the reason in a comment, and restore the same code just after
+  it. Do not move the suppression to .editorconfig or NoWarn.
+rule:
+  kind: preproc_pragma
+  any:
+    - regex: '^#\s*pragma\s+warning\s+disable\s*(//.*)?\s*$'
+    - all:
+        - regex: '^#\s*pragma\s+warning\s+disable\b'
+        - not:
+            inside:
+              kind: compilation_unit
+              stopBy: end
+              has:
+                kind: preproc_pragma
+                regex: '^#\s*pragma\s+warning\s+restore\b'
+                stopBy: end

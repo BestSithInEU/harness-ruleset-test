@@ -1,0 +1,9 @@
+# ast-grep project file. Paths are relative to this file.
+# From the repo root:
+#   ast-grep scan -c agent/sgconfig.yml --globs "!agent/**"
+#   ast-grep test --skip-snapshot-tests -c agent/sgconfig.yml
+# Every rule in rules/ needs a test in rule-tests/ (agent/kit/tests/test_presets.py checks).
+ruleDirs:
+  - rules
+testConfigs:
+  - testDir: rule-tests

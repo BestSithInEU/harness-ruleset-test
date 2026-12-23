@@ -1,0 +1,19 @@
+# Clippy may suggest `if let Ok(..)` for such a match, but that still hides the
+# error. It does report `if let Err(_) = x {}`, so this rule leaves that to it.
+id: rust-no-swallowed-error
+language: Rust
+severity: error
+message: "This arm throws the error away and carries on."
+note: >-
+  Return the error with `?`, or log it with context and handle it. If ignoring it
+  is correct, name the expected error in the pattern, or say why in a comment
+  inside the braces.
+rule:
+  kind: match_arm
+  all:
+    - has:
+        field: pattern
+        regex: '^Err\(\s*_\w*\s*\)$'
+    - has:
+        field: value
+        regex: '^(\{\s*\}|\(\s*\))$'

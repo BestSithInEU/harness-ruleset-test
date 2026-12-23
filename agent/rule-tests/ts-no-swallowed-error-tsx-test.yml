@@ -1,0 +1,27 @@
+id: ts-no-swallowed-error-tsx
+valid:
+  - |
+    try { f(); } catch (e) { report(e); }
+  - |
+    try { f(); } catch {
+      // storage is optional in private mode
+    }
+  - |
+    p.catch((e) => { report(e); });
+  - |
+    p.catch(report);
+  - |
+    p.then(() => {});
+  - |
+    el.on("x", () => {});
+invalid:
+  - |
+    try { f(); } catch {}
+  - |
+    try { f(); } catch (e) { }
+  - |
+    p.catch(() => {});
+  - |
+    p.catch((e) => undefined);
+  - |
+    p.catch(function () {});

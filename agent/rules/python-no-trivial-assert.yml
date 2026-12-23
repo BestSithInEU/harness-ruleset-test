@@ -1,0 +1,20 @@
+# Not covered by Ruff's default rules.
+id: python-no-trivial-assert
+language: Python
+severity: error
+message: "This assertion can never fail, so it tests nothing."
+note: >-
+  Assert on a value the code under test produced. If you cannot write a real
+  assertion yet, leave the test out and say so; do not add a placeholder.
+rule:
+  any:
+    - pattern: assert True
+    - pattern: assert True, $MSG
+    - pattern: assert not False
+    - pattern: assert not False, $MSG
+    - kind: assert_statement
+      regex: '^assert\s+[0-9]*[1-9][0-9]*\s*(,|$)'
+    - pattern: $SELF.assertTrue(True)
+    - pattern: $SELF.assertTrue(True, $MSG)
+    - pattern: $SELF.assertFalse(False)
+    - pattern: $SELF.assertFalse(False, $MSG)

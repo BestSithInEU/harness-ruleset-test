@@ -1,0 +1,90 @@
+# The checks an agent must pass before it may say "done".
+#
+# This default runs on any repository with only uv, Python and git. For a real
+# project, start from a language preset:
+#   uv run --no-cache --no-project --python 3.13 agent/kit/cli.py init --preset rust
+# (or python, typescript, dotnet)
+#
+# To add a check, add a [[check]] table. Unknown keys are errors.
+#   name      unique, kebab-case
+#   tier      "fast" runs on every stop; "full" adds slower checks, and runs in CI
+#   run       a list runs directly; a string runs through the shell. With a pipe or
+#             several lines it runs in bash and fails if any part or line fails. But
+#             `a; b`, `a || b` and `a && b` before the last line hide a failure of `a`.
+#   fix       what the agent should do when it fails, and what it must not do
+#   blocking  false = report, but do not fail (default true)
+#   enabled   false = do not run (default true)
+#   paths     run only when a changed file matches one of these globs
+#   rewrites  tracked files it writes again with the same content, such as generated code
+#   timeout_seconds
+version = 1
+
+[settings]
+max_hook_rounds = 3         # times the stop hook may send the agent back
+# The agent would kill the stop hook after 300 seconds (the timeout in
+# .claude/settings.json and .codex/hooks.json). So it answers 10 seconds before
+# that, and work that is not checked by then ends as UNVERIFIED.
+# Keep fast_timeout_seconds at least 30 below that, or raise both timeouts too.
+fast_timeout_seconds = 120  # time budget for the fast tier in the stop hook
+check_timeout_seconds = 600 # default limit for one check
+base_ref = "origin/main"    # your default branch
+protected_paths = ["agent/", ".claude/", ".codex/", ".agents/", ".github/workflows/", "sgconfig.yml", "mise.toml"]
+test_globs = ["tests/**", "**/*_test.*", "**/test_*.py", "**/*.test.*", "**/*.spec.*"]
+fingerprint_exclude = []    # generated files that are not gitignored
+# These have to exist, be filled in and be looked at every so many days. The `docs`
+# check says how. `docs_follow`: if a file on the left changes, so must the document.
+required_docs = ["AGENTS.md", "REVIEW.md", "ARCHITECTURE.md", ".github/ISSUE_TEMPLATE/agent-task.md"]
+docs_max_age_days = 90
+docs_follow = []
+hook_failure = "block"      # what a broken hook does; "allow" lets the agent go on unchecked
+acceptance_paths = []       # tests that people own; agents may not edit them
+approvers = ["BestSithInEU"]              # GitHub logins that may approve changes to the rules
+test_command = ""           # for `prove`, e.g. "pytest {files}": do new tests fail without the change?
+# For `tamper`, regular expressions: tests from your own macros or wrappers, with one group
+# around the name, and calls that count as an assertion.
+test_definitions = []       # e.g. ['^my_test!\(\s*(\w+)']
+assertion_patterns = []     # e.g. ['\bexpect_that\(']
+
+[[check]]
+name = "kit-tests"
+tier = "fast"
+run = "uv run --no-cache --no-project --python 3.13 agent/kit/run_tests.py"
+fix = "A harness test failed. If you did not change agent/, report it and stop: people own that folder. Do not delete or skip the test."
+timeout_seconds = 300
+paths = ["agent/**"]  # the harness tests itself only when the harness changes
+
+[[check]]
+name = "tamper"
+tier = "fast"
+run = "uv run --no-cache --no-project --python 3.13 agent/kit/cli.py tamper"
+fix = "Restore the tests and fix the code they cover. If the change is intended, stop and ask a person to approve it in agent/tamper-allow.toml. Do not edit that file or disguise the change."
+
+[[check]]
+name = "docs" # AGENTS.md, REVIEW.md, ARCHITECTURE.md, issue and pull request templates
+tier = "fast"
+run = "uv run --no-cache --no-project --python 3.13 agent/kit/cli.py docs"
+fix = "Missing document or map out of step: run `uv run --no-cache --no-project --python 3.13 agent/kit/cli.py docs --write`, then replace each TODO with what is true in the code. Named thing is gone: correct that line. Overdue, or its subject changed: read the document against the code, correct it, then run the same with `docs --checked FILE`. Do not run that without reading. Do not change what a rule demands: propose that to the user."
+
+# Enable the next two once ast-grep is installed (`mise install`, or
+# `uv tool install ast-grep-cli`). On Linux, `sg` is a different program.
+
+[[check]]
+name = "ast-grep-scan"
+tier = "full"
+enabled = false
+run = 'ast-grep scan -c agent/sgconfig.yml --globs "!agent/**"' # your code, not the harness
+fix = "Follow the note printed under each finding. Do not add an ast-grep-ignore comment or edit agent/rules/."
+
+[[check]]
+name = "ast-grep-rule-tests"
+tier = "full"
+enabled = false
+run = "ast-grep test --skip-snapshot-tests -c agent/sgconfig.yml"
+paths = ["agent/rules/**", "agent/rule-tests/**", "agent/sgconfig.yml"]
+fix = "A rule no longer matches its examples. Correct the rule, not the example, unless the example is wrong."
+
+[[check]]
+name = "unit-tests"
+tier = "fast"
+run = "python3 -m unittest discover -s tests"
+fix = "Fix the code, not the test."

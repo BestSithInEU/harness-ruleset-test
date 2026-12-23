@@ -1,0 +1,28 @@
+id: csharp-no-empty-catch
+valid:
+  - |
+    class C { void M() { try { F(); } catch (IOException e) { Log(e); } } }
+  - |
+    class C { void M() { try { F(); } catch (IOException) { throw; } } }
+  - |
+    class C {
+      void M() {
+        try { F(); }
+        catch (OperationCanceledException) {
+          // shutdown was requested
+        }
+      }
+    }
+  - |
+    class C { void M() { try { F(); } catch (OperationCanceledException) { } } }
+  - |
+    class C { void M() { try { F(); } catch (OperationCanceledException) when (t.IsCancellationRequested) {} } }
+invalid:
+  - |
+    class C { void M() { try { F(); } catch (TaskCanceledException) { } } }
+  - |
+    class C { void M() { try { F(); } catch { } } }
+  - |
+    class C { void M() { try { F(); } catch (Exception) {} } }
+  - |
+    class C { void M() { try { F(); } catch (IOException e) when (e.HResult == 1) { } } }

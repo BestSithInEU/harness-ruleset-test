@@ -1,0 +1,132 @@
+# The real gate. Hooks on a developer's machine can be off, skipped or broken;
+# this job reruns every check on a clean machine.
+#
+# Why it is set up this way:
+# - It runs on `pull_request`, never `pull_request_target`. A pull request
+#   changes code and build scripts that this job then executes.
+#   `pull_request_target` would run that code with the base repository's
+#   secrets and write token. Under `pull_request`, GitHub gives forks a
+#   read-only token and no secrets.
+# - It uses no secrets, and its token can only read. Checkout does not leave the
+#   token in .git/config for later steps, and only the last step gets it. Put work
+#   that needs a secret, such as deploying, in a separate workflow that pull requests
+#   cannot start.
+# - The job must keep the name `check-full`: the branch ruleset requires a check
+#   with exactly that name. Do not add `paths:` filters or a job-level `if:`.
+#   A filtered workflow leaves the check pending, and a skipped job counts as
+#   passed. The ruleset accepts that check only from GitHub Actions
+#   (integration_id 15368), so a token with write access cannot post it.
+# - Actions are pinned to full commit SHAs, because a tag can be moved to other
+#   code. Update the SHA and the version comment together; Dependabot and
+#   Renovate do that for you.
+# - If you turn on a merge queue, add `merge_group:` to the triggers.
+# - A pull request can change this file too. harness-guard.yml, which it cannot change,
+#   then asks for a person's approval.
+name: ci
+
+on:
+  pull_request:
+  push:
+    # Your default branch. Change it here and in `base_ref` in agent/checks.toml.
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: read # who approved a change to the rules
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check-full:
+    name: check-full
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # checks compare with origin/main, so they need history
+          persist-credentials: false
+
+      # With a mise.toml (`init --with-mise`), the pinned tools come from it.
+      - name: Install tools with mise
+        if: hashFiles('mise.toml') != ''
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+
+      # Otherwise uv and ast-grep come from PyPI.
+      - name: Install tools without mise
+        if: hashFiles('mise.toml') == ''
+        run: |
+          pipx install uv==0.14.0
+          pipx install ast-grep-cli==0.51.4
+
+      # Add your project's own setup here. Uncomment the whole step for your stack
+      # (remove "# " from each of its lines) and delete the others.
+
+      # - name: Set up Rust
+      #   run: |
+      #     rustup component add clippy rustfmt
+      #     cargo install --locked cargo-nextest
+
+      # - name: Set up Python (puts the project's tools on PATH)
+      #   run: |
+      #     uv sync --locked
+      #     echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+
+      # - name: Set up TypeScript
+      #   run: npm ci
+
+      # The .NET preset restores packages itself.
+      # - name: Set up .NET
+      #   run: dotnet tool restore
+
+      # Next to your language, if you use the `tla` pack. The runner has Java.
+      # - name: Set up TLA+
+      #   run: uv run --no-cache --no-project --python 3.13 agent/packs/tla/tlc.py --install
+
+      # --all runs every check, including those a `paths` filter would skip.
+      - name: Full tier
+        timeout-minutes: 60
+        run: uv run --no-cache --no-project --python 3.13 agent/kit/cli.py check --tier full --all
+
+      # A pull request brings its own rules. This judges it by those of the branch it
+      # goes to, with the program from there, and so fails if the change relaxes a rule it
+      # needs. The next step decides what that means. It has a time limit of its own: it
+      # may run the full tier twice more.
+      - name: Rules of the base branch
+        id: base-rules
+        if: github.event_name == 'pull_request' && !cancelled()
+        continue-on-error: true
+        timeout-minutes: 30
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git worktree prune
+          git worktree add --force --detach "$RUNNER_TEMP/base" "$BASE"
+          if [ ! -f "$RUNNER_TEMP/base/agent/kit/baserules.py" ]; then
+            echo "The base branch has no version of the harness that can do this."
+            exit 0
+          fi
+          # Code of the pull request ran above. It may have left files that Python would import.
+          git clean -ffdxq -- agent
+          uv run --no-cache --no-project --python 3.13 "$RUNNER_TEMP/base/agent/kit/cli.py" base-rules --in-place --base "$BASE"
+
+      # Relaxing a rule on purpose needs the approval of someone in `approvers`, as in
+      # harness-guard.yml. That workflow is the one a pull request cannot change.
+      - name: Approval, if it does not pass by those rules
+        if: github.event_name == 'pull_request' && !cancelled() && steps.base-rules.outcome != 'success'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          title="Rules of the base branch"
+          echo "::warning title=$title::This change does not pass by the rules of the branch it goes to, or could not be judged by them in time. See the step before this one, and review the changes to protected files."
+          if [ ! -f "$RUNNER_TEMP/base/agent/kit/baserules.py" ]; then
+            echo "The base branch could not be checked out."
+            exit 1
+          fi
+          if [ ! -f "$RUNNER_TEMP/base/agent/kit/approval.py" ]; then
+            echo "The base branch has no version of the harness that can look for an approval, so this only warns."
+            exit 0
+          fi
+          python3 "$RUNNER_TEMP/base/agent/kit/approval.py"

@@ -1,0 +1,26 @@
+# Vitest rejects .only when CI is set, but not in a local agent run.
+id: ts-no-focused-test
+language: TypeScript
+severity: error
+message: "`.only` stops every other test in the file from running."
+note: >-
+  Remove `.only` and run the whole suite. To run one test while debugging, pass
+  a filter on the command line: `npx vitest run -t "name"`.
+rule:
+  kind: call_expression
+  has:
+    field: function
+    regex: '^(it|test|describe|suite|bench)(\.\w+)*\.only(\.\w+)*$'
+---
+id: ts-no-focused-test-tsx
+language: Tsx
+severity: error
+message: "`.only` stops every other test in the file from running."
+note: >-
+  Remove `.only` and run the whole suite. To run one test while debugging, pass
+  a filter on the command line: `npx vitest run -t "name"`.
+rule:
+  kind: call_expression
+  has:
+    field: function
+    regex: '^(it|test|describe|suite|bench)(\.\w+)*\.only(\.\w+)*$'

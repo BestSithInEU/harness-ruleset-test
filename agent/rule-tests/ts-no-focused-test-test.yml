@@ -1,0 +1,23 @@
+id: ts-no-focused-test
+valid:
+  - |
+    it("adds", () => {});
+  - |
+    describe("math", () => {});
+  - |
+    it.each([1, 2])("n %i", (n) => {});
+  - |
+    query.only("id");
+  - |
+    permit.only("admin");
+invalid:
+  - |
+    it.only("adds", () => {});
+  - |
+    test.only("adds", () => {});
+  - |
+    describe.only("math", () => {});
+  - |
+    it.concurrent.only("adds", () => {});
+  - |
+    it.only.each([1, 2])("n %i", (n) => {});

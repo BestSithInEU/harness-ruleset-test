@@ -1,0 +1,86 @@
+id: rust-no-blanket-allow
+valid:
+  - |
+    #![deny(warnings)]
+    fn f() {}
+  - |
+    #![forbid(unsafe_code)]
+    fn f() {}
+  - |
+    #[allow(clippy::too_many_arguments, reason = "mirrors the C API")]
+    fn f() {}
+  - |
+    #[expect(unused_variables, reason = "used on Windows only")]
+    fn f(x: u8) {}
+  - |
+    #[expect(dead_code, reason = "see (unused) note")]
+    fn f() {}
+  - |
+    #![allow(clippy::cast_possible_truncation, reason = "register widths are checked in new()")]
+    fn f() {}
+  - |
+    #[expect(let_underscore_drop, reason = "the guard ends here on purpose")]
+    fn f() {}
+  - |
+    #[expect(non_camel_case_types, clippy::perf_like, reason = "names from the C header")]
+    struct foo_t;
+invalid:
+  - |
+    #![allow(dead_code)]
+    fn f() {}
+  - |
+    #![allow(clippy::unwrap_used, reason = "")]
+    fn f() {}
+  - |
+    #![allow(clippy::pedantic, reason = "noisy")]
+    fn f() {}
+  - |
+    mod m {
+        #![allow(unused_variables)]
+        fn f(x: u8) {}
+    }
+  - |
+    #[allow(clippy::all)]
+    fn f() {}
+  - |
+    #[allow(warnings, reason = "noisy")]
+    mod m {}
+  - |
+    #[allow(clippy::style)]
+    fn f() {}
+  - |
+    #[allow(clippy::complexity)]
+    fn f() {}
+  - |
+    #[allow(clippy::perf)]
+    fn f() {}
+  - |
+    #[allow(clippy::cargo)]
+    fn f() {}
+  - |
+    #[allow(nonstandard_style)]
+    fn f() {}
+  - |
+    #[allow(future_incompatible)]
+    fn f() {}
+  - |
+    #[allow(let_underscore)]
+    fn f() {}
+  - |
+    #[allow(keyword_idents)]
+    fn f() {}
+  - |
+    #[allow(refining_impl_trait)]
+    fn f() {}
+  - |
+    #[allow(rust_2018_idioms)]
+    fn f() {}
+  - |
+    #[allow(rust_2024_compatibility)]
+    fn f() {}
+  - |
+    #[allow(rustdoc::all)]
+    fn f() {}
+  - |
+    #[expect(clippy::unwrap_used, clippy::style, reason = "noisy")]
+    fn f() {}

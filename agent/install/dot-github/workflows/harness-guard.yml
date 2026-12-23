@@ -1,0 +1,44 @@
+# Fails if a pull request changes the rules (agent/, the hooks, workflows, tool settings)
+# and nobody in `approvers` approved that commit. `check-full` cannot do this: it runs the
+# pull request's own version of everything.
+#
+# Why it is set up this way:
+# - `pull_request_target` runs this file as it is on the default branch, so a pull request
+#   cannot change its own judge. That event is dangerous when a workflow then runs code of
+#   the pull request. This one must not: it checks out the default branch, and only asks
+#   GitHub which files changed and who approved. NEVER add a checkout of the pull request,
+#   an install step, or a `${{ }}` inside `run:`.
+# - The token can only read, and is given to one step.
+# - The job must keep the name `harness-guard`: the ruleset requires it. Do not add
+#   `paths:`, `branches:` or a job-level `if:`: a skipped job counts as passed.
+# - An approval does not start this again. After it, a person presses "Re-run failed jobs"
+#   in this run. `pull_request_review` would start it, but in the pull request's version.
+# - Someone who can push workflows can add one that reports the same name. So the ruleset
+#   also asks for a code owner's review, and an agent's token should have no permission
+#   for workflows (agent/docs/setup.md, step 7).
+name: harness-guard
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited] # edited: another base branch
+  merge_group: # does nothing unless you turn on a merge queue
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  harness-guard:
+    name: harness-guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Changes to protected files need an approval
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 agent/kit/approval.py

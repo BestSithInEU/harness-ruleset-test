@@ -1,0 +1,31 @@
+# Ruff 0.17 reports most of these by default (S110, S112, BLE001). This rule still applies
+# when a project selects its own Ruff rules, and it also covers a body of `...` and
+# contextlib.suppress. `return None` is left out: at a boundary it is often a choice.
+id: python-no-swallowed-exception
+language: Python
+severity: error
+message: "This catches every exception and does nothing."
+note: >-
+  Catch the specific exception you expect and handle it, or let it propagate. If
+  code at a boundary must survive any error, log it with logger.exception(...).
+rule:
+  any:
+    - kind: except_clause
+      # Anywhere in the list of types: `except (ValueError, Exception):` catches all too.
+      regex: '^except(\s*:|[^:]*[\s(,](builtins\.)?(Exception|BaseException)\b[^:]*:)'
+      has:
+        kind: block
+        # Perhaps a string that explains it, then nothing that does anything.
+        regex: '^((?s:""".*?"""|''''''.*?'''''')|"[^"\n]*"|''[^''\n]*'')?\s*(#[^\n]*\s*)*(pass|continue|\.\.\.)?\s*(#[^\n]*\s*)*$'
+    - kind: call
+      inside:
+        kind: with_item
+        stopBy: end
+      all:
+        - has:
+            field: function
+            regex: '^(contextlib\.)?suppress$'
+        - has:
+            field: arguments
+            has:
+              regex: '^(builtins\.)?(Exception|BaseException)$'

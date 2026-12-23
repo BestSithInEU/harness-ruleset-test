@@ -1,0 +1,13 @@
+
+
+# Subject above: `type: what changes`, up to about 70 characters, no full stop.
+#   feat fix refactor perf test docs build chore
+# Example: fix: round the VAT per line, not per order
+#
+# Then an empty line, and below it, if the diff does not say it:
+# - why this is needed, and what was wrong before
+# - what you did not verify: "Not verified: ..."
+# - the issue: "Refs #123" or "Fixes #123"
+#
+# Lines that start with # are left out. To see this when you commit, once per clone:
+#   git config commit.template .gitmessage

@@ -1,0 +1,37 @@
+id: ts-no-blanket-suppression
+valid:
+  - |
+    // @ts-expect-error upstream types omit "signal"
+    f(x);
+  - |
+    // eslint-disable-next-line no-console -- CLI output
+    console.log(x);
+  - |
+    /* eslint-disable no-console -- CLI entry point */
+  - |
+    // do not use @ts-ignore here
+    f(x);
+  - |
+    const s = "// @ts-ignore";
+invalid:
+  - |
+    // @ts-ignore
+    f(x);
+  - |
+    // @ts-ignore: broken
+    f(x);
+  - |
+    /* @ts-nocheck */
+    f(x);
+  - |
+    // @ts-expect-error
+    f(x);
+  - |
+    /* eslint-disable */
+    f(x);
+  - |
+    // eslint-disable-next-line
+    f(x);
+  - |
+    // eslint-disable-next-line -- noisy
+    f(x);

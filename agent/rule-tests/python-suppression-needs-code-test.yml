@@ -1,0 +1,28 @@
+id: python-suppression-needs-code
+valid:
+  - |
+    x = f()  # type: ignore[no-untyped-call]  # stubs are missing
+  - |
+    x = f()  # pyright: ignore[reportUnknownMemberType]
+  - |
+    import os  # noqa: F401  # re-exported
+  - |
+    s = "# type: ignore"
+  - |
+    x = 1  # the type is ignored here
+  - |
+    # ruff: noqa: F401  # generated file
+invalid:
+  - |
+    # ruff: noqa
+    import os
+  - |
+    x = f()  # type: ignore
+  - |
+    x = f()  # type: ignore  # broken stubs
+  - |
+    x = f()  # pyright: ignore
+  - |
+    import os  # noqa
+  - |
+    import os  # NOQA because reasons

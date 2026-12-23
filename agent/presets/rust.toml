@@ -1,0 +1,216 @@
+# Rust preset. Install it with:
+#   uv run --no-cache --no-project --python 3.13 agent/kit/cli.py init --preset rust
+# Then work through the setup notes below.
+#
+# Keys of a [[check]] (unknown keys are errors): name; tier ("fast" runs on every
+# stop, "full" adds slower checks and runs in CI); run (a string runs through the
+# shell); fix (told to the agent); blocking (false = report only); enabled; paths
+# (run only when a changed file matches a glob); rewrites (tracked files that it writes
+# again with the same content); timeout_seconds.
+#
+# Checks marked `blocking = false` need a tool or some setup that you may not
+# have yet. Make them blocking once they pass.
+#
+# Setup
+#
+# 1. Lints. In the workspace Cargo.toml:
+#
+#      [workspace.lints.clippy]
+#      unwrap_used = "deny"
+#      expect_used = "deny"
+#      todo = "deny"
+#      unimplemented = "deny"
+#      dbg_macro = "deny"
+#      undocumented_unsafe_blocks = "deny"
+#      allow_attributes_without_reason = "deny"
+#
+#    In EVERY member's Cargo.toml, or that crate silently opts out:
+#
+#      [lints]
+#      workspace = true
+#
+#    In clippy.toml:
+#
+#      allow-unwrap-in-tests = true
+#      allow-expect-in-tests = true
+#      allow-dbg-in-tests = true
+#
+# 2. Tools:
+#      cargo install --locked cargo-nextest cargo-mutants cargo-deny cargo-machete cargo-semver-checks
+#
+# 3. Commit Cargo.lock: `--locked` fails without it.
+# 4. No library crate, only binaries? Set `enabled = false` on api-compatibility
+#    below, which checks libraries only.
+# 5. For property tests, use the proptest crate. They run with the other tests.
+version = 1
+
+[settings]
+max_hook_rounds = 3
+# The agent would kill the stop hook after 300 seconds (the timeout in
+# .claude/settings.json and .codex/hooks.json). So it answers 10 seconds before
+# that, and work that is not checked by then ends as UNVERIFIED.
+# Keep fast_timeout_seconds at least 30 below that, or raise both timeouts too.
+fast_timeout_seconds = 120
+check_timeout_seconds = 600
+base_ref = "origin/main" # your default branch; the commands below name it too
+# An agent may not edit these. They include the files that relax the checks.
+# `**/` means in any folder: most tools also read a settings file next to the code, and it
+# wins over the one in the root.
+protected_paths = [
+    "agent/",
+    ".claude/",
+    ".codex/",
+    ".agents/",
+    ".github/workflows/",
+    "mise.toml",
+    "**/clippy.toml",
+    "**/.clippy.toml",
+    "**/rustfmt.toml",
+    "**/.rustfmt.toml",
+    "**/deny.toml",
+    "**/.deny.toml",
+    "**/.cargo/",
+    ".config/nextest.toml",
+]
+test_globs = [
+    "tests/**",
+    "**/tests/**",
+    "**/*_test.rs",
+    "**/tests.rs",
+]
+# Files the tools below write. Put them in .gitignore too: a check that changes
+# a tracked or unignored file makes the run "unverified".
+fingerprint_exclude = [
+    "target/**",
+]
+# Tests that people own, for example ["acceptance/"]. Agents may run them, not edit them.
+acceptance_paths = []
+# GitHub logins of people who may approve a change to protected files, for example
+# ["alice"]. Never an agent's. harness-guard.yml reads the list on the default branch.
+approvers = []
+# For `cli.py prove`; {files} stands for the changed test files.
+# Cargo cannot select tests by file, so this runs all of them. Tests inside src/ files are
+# not judged: they cannot be separated from the code.
+test_command = "cargo test --workspace --all-features --locked --tests"
+# These have to exist, be filled in and be looked at every so many days. The `docs`
+# check says how. `docs_follow`: if a file on the left changes, so must the document.
+required_docs = ["AGENTS.md", "REVIEW.md", "ARCHITECTURE.md", ".github/ISSUE_TEMPLATE/agent-task.md"]
+docs_max_age_days = 90
+docs_follow = []
+
+# --- fast tier: runs every time the agent stops ---
+
+[[check]]
+name = "types"
+tier = "fast"
+run = "cargo check --workspace --all-targets --all-features --locked"
+fix = "Fix the first compile error, then run it again; later errors often follow from it. If Cargo.lock is out of date because you changed a dependency on purpose, run `cargo check` once without --locked. Do not comment code out or use todo!()."
+
+[[check]]
+name = "lint"
+tier = "fast"
+run = "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings"
+fix = "Change the code as Clippy suggests. For unwrap or expect, return a Result and use `?`. Do not add #[allow] or #[expect], and do not edit the lint table or clippy.toml."
+
+[[check]]
+name = "format"
+tier = "fast"
+run = "cargo fmt --all -- --check"
+fix = "Run `cargo fmt --all`. Do not format by hand or add #[rustfmt::skip]."
+
+# Needs cargo-nextest. Without it, use `cargo test --workspace --all-features --locked`.
+# --all-features here and in the other checks: a test behind a feature that is off never
+# runs, and nothing says so. If your features exclude each other, name them with
+# `--features` and add a check for each set.
+# If the suite is too slow for the fast tier, move this to the full tier and
+# run one crate and everything that depends on it here:
+#   cargo nextest run --all-features -E "rdeps(my-crate)" --no-tests=pass
+[[check]]
+name = "tests"
+tier = "fast"
+run = "cargo nextest run --workspace --all-features"
+fix = "No `cargo nextest`? Stop and ask a person to install it. Otherwise fix the code the assertion covers; change the test only if the brief did. Do not delete it, add #[ignore] or loosen it."
+
+[[check]]
+name = "tamper"
+tier = "fast"
+run = "uv run --no-cache --no-project --python 3.13 agent/kit/cli.py tamper"
+fix = "Restore the tests and fix the code they cover. If the change is intended, stop and ask a person to approve it in agent/tamper-allow.toml. Do not edit that file or disguise the change."
+
+[[check]]
+name = "docs" # AGENTS.md, REVIEW.md, ARCHITECTURE.md, issue and pull request templates
+tier = "fast"
+run = "uv run --no-cache --no-project --python 3.13 agent/kit/cli.py docs"
+fix = "Missing document or map out of step: run `uv run --no-cache --no-project --python 3.13 agent/kit/cli.py docs --write`, then replace each TODO with what is true in the code. Named thing is gone: correct that line. Overdue, or its subject changed: read the document against the code, correct it, then run the same with `docs --checked FILE`. Do not run that without reading. Do not change what a rule demands: propose that to the user."
+
+# --- full tier: runs in CI and before a pull request ---
+
+# Asks cargo first: a project with only binaries has no doc tests, and passes.
+[[check]]
+name = "doc-tests" # nextest does not run these
+tier = "full"
+run = "uv run --no-cache --no-project --python 3.13 agent/kit/rust_doc_tests.py"
+fix = "If cargo reports an error in Cargo.toml or in the code, fix that first. Otherwise correct the example in the doc comment so that it compiles and passes. Do not mark it `ignore` or `no_run` to get past this."
+
+# Mutates only the lines this branch changed, including uncommitted ones: the
+# diff must match the files on disk, or cargo-mutants exits with 5. A new file is left
+# out until git knows it: commit it, or run `git add -N FILE`.
+# Results go to target/mutants.out. If you moved the target directory, change
+# both paths. Exit codes: 2 missed mutants, 3 timeout, 4 tests already failing,
+# 5 bad diff.
+[[check]]
+name = "mutation"
+tier = "full"
+blocking = false
+run = "git diff --merge-base origin/main --output=target/pr.diff && cargo mutants --all-features --in-diff target/pr.diff --output target"
+timeout_seconds = 1800
+fix = "If cargo has no `mutants` command, say in the pull request that this did not run. New files count only after `git add -N FILE` or a commit. Each MISSED line is a change to your code that no test noticed. Add an assertion that fails for that change. Do not exclude the function or add #[mutants::skip]. Exit code 4 means the tests already fail: fix those first."
+
+# Without deny.toml this passes but enforces almost nothing: run
+# `cargo deny init`, then list banned crates under [bans].
+# Boundaries inside your own code are best enforced by splitting crates.
+[[check]]
+name = "dependency-rules"
+tier = "full"
+blocking = false
+run = "cargo deny check bans"
+fix = "If cargo has no `deny` command, say in the pull request that this did not run. Remove the banned or duplicate dependency, or use the approved one. Do not edit deny.toml; ask a person if you need an exception."
+
+# cargo-machete 0.10.1 does not build on Rust 1.97; there, install it separately with
+# `cargo install --locked cargo-machete@0.9.1`.
+[[check]]
+name = "unused-dependencies"
+tier = "full"
+blocking = false
+run = "cargo machete"
+fix = "If cargo has no `machete` command, say in the pull request that this did not run. Remove the unused dependency from that crate's Cargo.toml. If only a macro or build script uses it, say so and leave it; do not add it to an ignore list yourself."
+
+# For library crates with outside users. Disable it for applications.
+# Exit codes: 100 breaking change, 101 could not run.
+[[check]]
+name = "api-compatibility"
+tier = "full"
+blocking = false
+run = "cargo semver-checks --baseline-rev origin/main"
+timeout_seconds = 1200
+fix = "If cargo has no `semver-checks` command, say in the pull request that this did not run. If it reports a break: you changed the public API in a breaking way. Keep the old item and deprecate it, or say in the pull request that this is breaking. Do not raise the version number just to get past this."
+
+# Runs the tests this branch changed in a temporary copy, with and without the rest of the
+# change. A test that passes without it says nothing about it. Enable it when `test_command`
+# works in a fresh copy (see `worktree_setup`). Keep it non-blocking: a refactoring, or a new
+# test of old code, fails it with good reason.
+[[check]]
+name = "prove"
+tier = "full"
+enabled = false
+blocking = false
+run = "uv run --no-cache --no-project --python 3.13 agent/kit/cli.py prove"
+timeout_seconds = 1800
+fix = "NOT PROVED: a changed test should fail without your change. Assert what the change does, not only that it runs. For a refactoring, or a test of old behaviour, say in the pull request that this is why. Could not be judged: make the tests pass first."
+
+[[check]]
+name = "ast-grep-scan" # house rules in agent/rules/
+tier = "full"
+blocking = false       # make it true once ast-grep is installed for everyone
+run = 'ast-grep scan -c agent/sgconfig.yml --globs "!agent/**"' # your code, not the harness
+fix = "Follow the note printed under each finding. Do not add an ast-grep-ignore comment or edit agent/rules/."

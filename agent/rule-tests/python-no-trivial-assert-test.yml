@@ -1,0 +1,27 @@
+id: python-no-trivial-assert
+valid:
+  - |
+    assert result is True
+  - |
+    assert f(True)
+  - |
+    assert True == f()
+  - |
+    assert 1 == count()
+  - |
+    self.assertTrue(result)
+  - |
+    assert False, "unreachable"
+invalid:
+  - |
+    assert True
+  - |
+    assert True, "works"
+  - |
+    assert not False
+  - |
+    assert 1
+  - |
+    self.assertTrue(True)
+  - |
+    self.assertFalse(False, "ok")

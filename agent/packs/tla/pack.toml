@@ -1,0 +1,14 @@
+# Checks TLA+ models with TLC. Switch it on with `packs = ["tla"]` at the top of
+# agent/checks.toml. How to use it: agent/packs/tla/README.md
+
+[settings]
+# What must hold, and for which model. People decide that; agents work on the design.
+protected_paths = ["specs/**/MC*"]
+
+[[check]]
+name = "tla"
+tier = "full"
+run = "uv run --no-cache --no-project --python 3.13 agent/packs/tla/tlc.py"
+paths = ["specs/**", "agent/packs/tla/**"]
+timeout_seconds = 900
+fix = "TLC prints the steps that lead to the violation. Correct the design in the specification, and the code if it does the same. Do not remove a step such as a lost message to make it pass. The MC files belong to people: if a property is wrong, say why and stop."

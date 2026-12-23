@@ -1,0 +1,16 @@
+# Pyright and Ruff 0.17's default rules accept a suppression with no code.
+id: python-suppression-needs-code
+language: Python
+severity: error
+message: "Name the exact error being suppressed."
+note: >-
+  First try to fix the type or lint error. If it is a false positive, use
+  `# type: ignore[code]`, `# pyright: ignore[rule]` or `# noqa: CODE`, and give
+  the reason in the same comment. Do not add a suppression just to get a check
+  to pass.
+rule:
+  kind: comment
+  any:
+    - regex: '#\s*(type|pyright):\s*ignore\b\s*([^\[\s]|$)'
+    - regex: '#\s*(ruff|flake8):\s*(?i:noqa)\s*(#|$)'
+    - regex: '#\s*(?i:noqa)\b\s*([^:\s]|$)'

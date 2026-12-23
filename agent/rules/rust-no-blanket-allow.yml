@@ -1,0 +1,20 @@
+# A crate or module may allow single lints if it says why. Lint groups never.
+id: rust-no-blanket-allow
+language: Rust
+severity: error
+message: "Do not switch off a lint group, or a lint for a whole crate or module without a reason."
+note: >-
+  Fix the code the lint points at. If one item really needs an exception, put
+  #[expect(clippy::the_lint, reason = "...")] on that item only. Do not move the
+  allow to Cargo.toml or clippy.toml.
+rule:
+  any:
+    - all:
+        - kind: inner_attribute_item
+          regex: '^#!\[\s*(allow|expect)\s*\('
+        - not:
+            regex: '\breason\s*=\s*"[^"]*\S[^"]*"'
+    - any:
+        - kind: attribute_item
+        - kind: inner_attribute_item
+      regex: '^#!?\[\s*(allow|expect)\s*\([^"]*\b(warnings|unused|nonstandard_style|future_incompatible|let_underscore|keyword_idents|refining_impl_trait|rust_20\d\d_\w+|rustdoc::all|clippy::(all|cargo|complexity|correctness|nursery|pedantic|perf|restriction|style|suspicious))\s*[,)]'

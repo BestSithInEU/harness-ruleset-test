@@ -1,0 +1,11 @@
+# Compilers and the built-in .NET analyzers accept this.
+id: csharp-no-trivial-assert
+language: CSharp
+severity: error
+message: "This assertion can never fail, so it tests nothing."
+note: >-
+  Assert on a value the code under test produced. If you cannot write a real
+  assertion yet, leave the test out and say so; do not add a placeholder.
+rule:
+  kind: invocation_expression
+  regex: '^Assert\.(True|IsTrue)\(\s*true\s*[,)]|^Assert\.That\(\s*true\s*\)|^Assert\.(False|IsFalse)\(\s*false\s*[,)]'

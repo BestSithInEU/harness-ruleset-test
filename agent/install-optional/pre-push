@@ -1,0 +1,59 @@
+#!/bin/sh
+# Refuses a push unless the fast checks passed for the files as they are now. Without a
+# fresh pass it runs them. `init --with-git-hooks` makes git call this script.
+#
+# `git push --no-verify` skips it, for an agent too. It saves a round with CI; it does
+# not replace the branch ruleset.
+
+refuse() {
+    printf '\nagent-harness: push refused. %s\n' "$1" >&2
+    printf 'To push without this check, for example unfinished work: git push --no-verify\n' >&2
+    exit 1
+}
+
+# git writes a line per ref: <local ref> <its commit> <remote ref> <commit there>
+refs=$(cat)
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd) || exit 1
+cd "$root" || exit 1
+unset $(git rev-parse --local-env-vars) # or the checks' own git commands work on the wrong repository
+
+head=$(git rev-parse --verify --quiet HEAD)
+check=
+others=
+while read -r ref commit _; do
+    case $commit in *[!0]*) ;; *) continue ;; esac # nothing, or only zeros: a deletion
+    commit=$(git rev-parse --verify --quiet "$commit^{commit}") || continue
+    if [ "$commit" = "$head" ]; then
+        check=yes
+    elif [ -z "$(git branch -r --contains "$commit" 2>/dev/null)" ]; then
+        others="$others $ref"
+    fi
+done <<EOF
+$refs
+EOF
+
+[ -z "$others" ] || refuse "The checks run on the files here, and these are other commits:$others. Check each out and push it from there."
+[ -n "$check" ] || exit 0
+
+if uv run --no-cache --no-project --python 3.13 python -c '' </dev/null >/dev/null 2>&1; then
+    harness() { uv run --no-cache --no-project --python 3.13 agent/kit/cli.py "$@" </dev/null; }
+else
+    for python in python3 python ''; do
+        "$python" -c 'import sys; sys.exit(sys.version_info < (3, 11))' </dev/null >/dev/null 2>&1 && break
+    done
+    [ -n "$python" ] || refuse "Neither uv nor Python 3.11 starts here, so nothing could be checked."
+    harness() { "$python" agent/kit/cli.py "$@" </dev/null; }
+fi
+
+# In Claude's sandbox git also sees devices that stand for protected names; they are no work.
+if ! git diff --quiet HEAD -- || git ls-files -o --exclude-standard | { while read -r file; do [ -c "$file" ] || exit 0; done; exit 1; }; then
+    echo "agent-harness: note: the checks include your uncommitted changes, which this push does not." >&2
+fi
+harness evidence >/dev/null 2>&1 && exit 0
+echo "agent-harness: no fresh pass for these files, so the fast checks run now." >&2
+harness check --tier fast >&2
+case $? in
+    0) exit 0 ;;
+    1) refuse "The fast checks did not pass, see above." ;;
+    *) refuse "The fast checks could not run, see above." ;;
+esac

@@ -1,0 +1,184 @@
+# .NET preset. Install it with:
+#   uv run --no-cache --no-project --python 3.13 agent/kit/cli.py init --preset dotnet
+# Then work through the setup notes below.
+#
+# Keys of a [[check]] (unknown keys are errors): name; tier ("fast" runs on every
+# stop, "full" adds slower checks and runs in CI); run (a string runs through the
+# shell); fix (told to the agent); blocking (false = report only); enabled; paths
+# (run only when a changed file matches a glob); rewrites (tracked files that it writes
+# again with the same content); timeout_seconds.
+#
+# Checks marked `blocking = false` need a tool or some setup that you may not
+# have yet. Make them blocking once they pass.
+#
+# Setup
+#
+# 1. In Directory.Build.props:
+#
+#      <Project>
+#        <PropertyGroup>
+#          <Nullable>enable</Nullable>
+#          <AnalysisMode>All</AnalysisMode>
+#          <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
+#          <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+#          <EnablePackageValidation>true</EnablePackageValidation>
+#        </PropertyGroup>
+#      </Project>
+#
+#    Run `dotnet restore` once and commit the packages.lock.json files.
+#    AnalysisMode All is strict; an older codebase can start with Recommended.
+#
+# 2. Mutation: `dotnet new tool-manifest`, then `dotnet tool install dotnet-stryker`.
+# 3. Boundaries: write them as tests with the ArchUnitNET.xUnit package, so they
+#    run in `dotnet test` and need no check of their own.
+# 4. For property tests, use CsCheck or FsCheck. They run with the other tests.
+# 5. .gitignore: `dotnet new gitignore`, plus StrykerOutput/
+#
+# The commands expect one solution or project file in the repository root;
+# otherwise add its path to each one.
+version = 1
+
+[settings]
+max_hook_rounds = 3
+# The agent would kill the stop hook after 300 seconds (the timeout in
+# .claude/settings.json and .codex/hooks.json). So it answers 10 seconds before
+# that, and work that is not checked by then ends as UNVERIFIED.
+# Keep fast_timeout_seconds at least 30 below that, or raise both timeouts too.
+fast_timeout_seconds = 120
+check_timeout_seconds = 600
+base_ref = "origin/main" # your default branch; the commands below name it too
+# An agent may not edit these. They include the files that relax the checks.
+# `**/` means in any folder: most tools also read a settings file next to the code, and it
+# wins over the one in the root.
+protected_paths = [
+    "agent/",
+    ".claude/",
+    ".codex/",
+    ".agents/",
+    ".github/workflows/",
+    "mise.toml",
+    "**/.editorconfig",
+    "**/.globalconfig",
+    "**/Directory.Build.props",
+    "**/Directory.Build.targets",
+    "**/Directory.Build.rsp",
+    "**/stryker-config.json",
+]
+test_globs = [
+    "tests/**",
+    "test/**",
+    "**/*Tests/**",
+    "**/*Tests.cs",
+    "**/*Test.cs",
+]
+# Files the tools below write. Put them in .gitignore too: a check that changes
+# a tracked or unignored file makes the run "unverified".
+fingerprint_exclude = [
+    "StrykerOutput/**",
+]
+# Tests that people own, for example ["acceptance/"]. Agents may run them, not edit them.
+acceptance_paths = []
+# GitHub logins of people who may approve a change to protected files, for example
+# ["alice"]. Never an agent's. harness-guard.yml reads the list on the default branch.
+approvers = []
+# For `cli.py prove`; {files} stands for the changed test files.
+# It cannot select tests by file, so this runs all of them, and restores and builds first.
+test_command = "dotnet test"
+# These have to exist, be filled in and be looked at every so many days. The `docs`
+# check says how. `docs_follow`: if a file on the left changes, so must the document.
+required_docs = ["AGENTS.md", "REVIEW.md", "ARCHITECTURE.md", ".github/ISSUE_TEMPLATE/agent-task.md"]
+docs_max_age_days = 90
+docs_follow = ["**/*.sln -> ARCHITECTURE.md", "**/*.slnx -> ARCHITECTURE.md"]
+
+# --- fast tier: runs every time the agent stops ---
+
+# The order matters: later checks use what these two produce.
+[[check]]
+name = "restore"
+tier = "fast"
+run = "dotnet restore --locked-mode"
+fix = "If you changed a package on purpose, run `dotnet restore --force-evaluate` and include the updated packages.lock.json. Otherwise undo the change to the project file. Do not delete the lock file."
+
+# Keep --no-incremental. Without it, a second build skips the compiler, shows none
+# of the earlier warnings and passes, even right after this check has failed.
+[[check]]
+name = "build" # compiler, analyzers and code style
+tier = "fast"
+run = "dotnet build --no-restore --no-incremental -warnaserror"
+fix = "Fix the first error, then build again. For nullable warnings, handle the null. Do not use `!`, #pragma warning disable, NoWarn or [SuppressMessage], and do not edit .editorconfig."
+
+[[check]]
+name = "format"
+tier = "fast"
+run = "dotnet format --verify-no-changes --no-restore"
+fix = "Run `dotnet format --no-restore`. If it reports compile errors, fix the build first."
+
+# Leaves out tests marked [Trait("Category", "Slow")]; the full tier runs them.
+# `dotnet test --no-build` exits 0 when it finds no test project or no built
+# tests, so it proves something only when the build check passed as well.
+[[check]]
+name = "fast-tests"
+tier = "fast"
+run = 'dotnet test --no-build --filter "Category!=Slow"'
+fix = "Read the assertion and fix the code it covers. Change the test only if the brief changed the behaviour. Do not delete it, add Skip, mark it Slow or loosen the assertion. If the build failed, fix that first."
+
+[[check]]
+name = "tamper"
+tier = "fast"
+run = "uv run --no-cache --no-project --python 3.13 agent/kit/cli.py tamper"
+fix = "Restore the tests and fix the code they cover. If the change is intended, stop and ask a person to approve it in agent/tamper-allow.toml. Do not edit that file or disguise the change."
+
+[[check]]
+name = "docs" # AGENTS.md, REVIEW.md, ARCHITECTURE.md, issue and pull request templates
+tier = "fast"
+run = "uv run --no-cache --no-project --python 3.13 agent/kit/cli.py docs"
+fix = "Missing document or map out of step: run `uv run --no-cache --no-project --python 3.13 agent/kit/cli.py docs --write`, then replace each TODO with what is true in the code. Named thing is gone: correct that line. Overdue, or its subject changed: read the document against the code, correct it, then run the same with `docs --checked FILE`. Do not run that without reading. Do not change what a rule demands: propose that to the user."
+
+# --- full tier: runs in CI and before a pull request ---
+
+[[check]]
+name = "tests" # all of them, including ArchUnitNET boundary rules
+tier = "full"
+run = "dotnet test --no-build"
+fix = "Read the assertion and fix the code it covers. If an architecture rule failed, move the code or remove the reference; do not edit the rule. Do not delete a test, add Skip or loosen the assertion."
+
+# Mutates only files changed since origin/main. Run it in a test project's
+# folder, or name the project with --project.
+# Set "thresholds": { "break": 60 } (your number) in stryker-config.json, or this
+# passes however many mutants survive.
+[[check]]
+name = "mutation"
+tier = "full"
+blocking = false
+run = "dotnet stryker --since:origin/main"
+timeout_seconds = 1800
+fix = "Each surviving mutant is a change to your code that no test noticed. Add an assertion that fails for it. Do not add `// Stryker disable` comments or lower the threshold."
+
+# For published packages. Set <PackageValidationBaselineVersion> to your last
+# release, or this compares only the target frameworks inside the new package.
+[[check]]
+name = "api-compatibility"
+tier = "full"
+blocking = false
+run = "dotnet pack --no-restore"
+fix = "A CP error means you broke the public API. Keep the old member and mark it [Obsolete], or say in the pull request that this is breaking. Do not generate a suppression file."
+
+# Runs the tests this branch changed in a temporary copy, with and without the rest of the
+# change. A test that passes without it says nothing about it. Enable it when `test_command`
+# works in a fresh copy (see `worktree_setup`). Keep it non-blocking: a refactoring, or a new
+# test of old code, fails it with good reason.
+[[check]]
+name = "prove"
+tier = "full"
+enabled = false
+blocking = false
+run = "uv run --no-cache --no-project --python 3.13 agent/kit/cli.py prove"
+timeout_seconds = 1800
+fix = "NOT PROVED: a changed test should fail without your change. Assert what the change does, not only that it runs. For a refactoring, or a test of old behaviour, say in the pull request that this is why. Could not be judged: make the tests pass first."
+
+[[check]]
+name = "ast-grep-scan" # house rules in agent/rules/
+tier = "full"
+blocking = false       # make it true once ast-grep is installed for everyone
+run = 'ast-grep scan -c agent/sgconfig.yml --globs "!agent/**"' # your code, not the harness
+fix = "Follow the note printed under each finding. Do not add an ast-grep-ignore comment or edit agent/rules/."

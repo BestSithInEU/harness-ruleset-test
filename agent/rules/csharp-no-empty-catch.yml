@@ -1,0 +1,19 @@
+# CA1031 covers only general exception types; this covers every empty catch.
+id: csharp-no-empty-catch
+language: CSharp
+severity: error
+message: "This catch block throws the exception away."
+note: >-
+  Remove the try/catch, or catch the specific exception and handle or log it. If
+  ignoring it is correct, catch only that type and say why in a comment inside
+  the braces.
+rule:
+  kind: catch_clause
+  has:
+    field: body
+    regex: '^\{\s*\}$'
+  # Stopping quietly when cancelled is the normal thing to do.
+  not:
+    has:
+      kind: catch_declaration
+      regex: '^\(\s*(System\.)?OperationCanceledException\b'

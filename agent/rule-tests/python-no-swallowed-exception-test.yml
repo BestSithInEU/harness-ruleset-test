@@ -1,0 +1,151 @@
+id: python-no-swallowed-exception
+valid:
+  - |
+    try:
+        f()
+    except FileNotFoundError:
+        pass
+  - |
+    try:
+        f()
+    except Exception:
+        logger.exception("f failed")
+        raise
+  - |
+    try:
+        f()
+    except Exception as exc:
+        raise AppError("f failed") from exc
+  - |
+    try:
+        f()
+    except ExceptionalCase:
+        pass
+  - |
+    try:
+        f()
+    except (ValueError, errors.ExceptionalCase):
+        pass
+  - |
+    try:
+        f()
+    except (ValueError, Exception) as exc:
+        pass  # keep the count right
+        failures += 1
+  - |
+    for row in rows:
+        try:
+            load(row)
+        except ValueError:
+            continue
+  - |
+    try:
+        return f()
+    except Exception:
+        return None
+  - |
+    for row in rows:
+        try:
+            load(row)
+        except Exception:
+            """Counted below."""
+            failures += 1
+            continue
+  - |
+    with contextlib.suppress(FileNotFoundError):
+        f()
+  - |
+    with suppress(errors.ExceptionalCase):
+        f()
+  - |
+    with record(Exception):
+        f()
+invalid:
+  - |
+    try:
+        f()
+    except:
+        pass
+  - |
+    try:
+        f()
+    except Exception:
+        pass
+  - |
+    try:
+        f()
+    except BaseException as exc:
+        ...
+  - |
+    try:
+        f()
+    except (Exception, OSError):
+        pass
+  - |
+    try:
+        f()
+    except (ValueError, Exception):
+        pass
+  - |
+    try:
+        f()
+    except (ValueError, BaseException) as exc:
+        ...
+  - |
+    try:
+        f()
+    except builtins.Exception:
+        pass
+  - |
+    try:
+        f()
+    except (OSError, builtins.BaseException):
+        pass
+  - |
+    try:
+        f()
+    except(ValueError,Exception):
+        pass
+  - |
+    try:
+        f()
+    except (
+        ValueError,
+        Exception,
+    ):
+        pass
+  - |
+    try:
+        f()
+    except:
+        pass  # never mind
+  - |
+    for row in rows:
+        try:
+            load(row)
+        except Exception:
+            continue
+  - |
+    for row in rows:
+        try:
+            load(row)
+        except Exception:
+            # a bad row
+            continue  # never mind
+  - |
+    try:
+        f()
+    except Exception:
+        """It does not matter."""
+        pass
+  - |
+    try:
+        f()
+    except Exception:
+        "It does not matter."
+  - |
+    with contextlib.suppress(Exception):
+        f()
+  - |
+    with open(name) as file, suppress(ValueError, BaseException):
+        f(file)

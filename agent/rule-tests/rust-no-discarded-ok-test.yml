@@ -1,0 +1,15 @@
+id: rust-no-discarded-ok
+valid:
+  - |
+    fn f() { let v = g().ok(); }
+  - |
+    fn f() -> Option<u8> { g().ok() }
+  - |
+    fn f() { g().ok().map(h); }
+  - |
+    fn f() -> Result<(), E> { g()?; Ok(()) }
+invalid:
+  - |
+    fn f() { g().ok(); }
+  - |
+    fn f() { std::fs::remove_file(p).ok(); }

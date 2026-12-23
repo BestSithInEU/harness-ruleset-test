@@ -1,0 +1,17 @@
+id: csharp-no-trivial-assert
+valid:
+  - |
+    class C { void M() { Assert.True(result); } }
+  - |
+    class C { void M() { Assert.Equal(true, result); } }
+  - |
+    class C { void M() { Assert.That(true, Is.EqualTo(result)); } }
+invalid:
+  - |
+    class C { void M() { Assert.True(true); } }
+  - |
+    class C { void M() { Assert.True(true, "ok"); } }
+  - |
+    class C { void M() { Assert.IsFalse(false); } }
+  - |
+    class C { void M() { Assert.That(true); } }

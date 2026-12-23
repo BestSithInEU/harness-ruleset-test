@@ -1,0 +1,221 @@
+# Python preset. Install it with:
+#   uv run --no-cache --no-project --python 3.13 agent/kit/cli.py init --preset python
+# Then work through the setup notes below.
+#
+# Keys of a [[check]] (unknown keys are errors): name; tier ("fast" runs on every
+# stop, "full" adds slower checks and runs in CI); run (a string runs through the
+# shell); fix (told to the agent); blocking (false = report only); enabled; paths
+# (run only when a changed file matches a glob); rewrites (tracked files that it writes
+# again with the same content); timeout_seconds.
+#
+# Checks marked `blocking = false` need a tool or some setup that you may not
+# have yet. Make them blocking once they pass.
+#
+# Setup
+#
+# 1. Tools, as development dependencies:
+#      uv add --dev pyright ruff pytest hypothesis import-linter vulture deptry griffe mutmut
+#    The commands are called by name, so activate the project's environment
+#    before starting the agent (`source .venv/bin/activate`, or
+#    `.venv\Scripts\activate` on Windows). Or put `uv run ` in front of each one.
+#
+# 2. Keep your tools out of agent/ (the harness has its own tests and style) and
+#    out of mutants/ (mutmut's copy of your code). The Ruff commands below already
+#    leave out agent/; Pyright has no flag for it. Leave out .claude/ too: Claude
+#    keeps worktrees there, with other copies of your code. In pyproject.toml:
+#      [tool.ruff]
+#      extend-exclude = ["agent", "mutants"]
+#      [tool.pytest.ini_options]
+#      testpaths = ["tests"]
+#      [tool.pyright]
+#      typeCheckingMode = "strict"   # or "standard" for an older codebase
+#      exclude = ["agent", "mutants", ".venv", ".claude", "**/__pycache__"]
+#      [tool.deptry]
+#      extend_exclude = ["agent", "mutants"]
+#
+# 3. .gitignore: mutants/ .import_linter_cache/
+# 4. For property tests, use Hypothesis. They run with the other tests.
+version = 1
+
+[settings]
+max_hook_rounds = 3
+# The agent would kill the stop hook after 300 seconds (the timeout in
+# .claude/settings.json and .codex/hooks.json). So it answers 10 seconds before
+# that, and work that is not checked by then ends as UNVERIFIED.
+# Keep fast_timeout_seconds at least 30 below that, or raise both timeouts too.
+fast_timeout_seconds = 120
+check_timeout_seconds = 600
+base_ref = "origin/main" # your default branch; the commands below name it too
+# An agent may not edit these. They include the files that relax the checks.
+# `**/` means in any folder: most tools also read a settings file next to the code, and it
+# wins over the one in the root.
+protected_paths = [
+    "agent/",
+    ".claude/",
+    ".codex/",
+    ".agents/",
+    ".github/workflows/",
+    "mise.toml",
+    "**/ruff.toml",
+    "**/.ruff.toml",
+    "**/pyrightconfig.json",
+    "**/.importlinter",
+    "**/importlinter.toml",
+    "**/pytest.ini",
+    "**/.pytest.ini",
+    "**/pytest.toml",
+    "**/.pytest.toml",
+    "**/tox.ini",
+]
+test_globs = [
+    "tests/**",
+    "**/test_*.py",
+    "**/*_test.py",
+    "**/conftest.py",
+]
+# Files the tools below write. Put them in .gitignore too: a check that changes
+# a tracked or unignored file makes the run "unverified".
+fingerprint_exclude = [
+    ".testmondata*",
+    "mutants/**",
+]
+# Tests that people own, for example ["acceptance/"]. Agents may run them, not edit them.
+acceptance_paths = []
+# GitHub logins of people who may approve a change to protected files, for example
+# ["alice"]. Never an agent's. harness-guard.yml reads the list on the default branch.
+approvers = []
+# For `cli.py prove`; {files} stands for the changed test files.
+test_command = "pytest -q {files}"
+# What a fresh copy or worktree needs first, for example "uv sync". Then put `uv run ` in
+# front of `pytest` above, or it takes the environment, and perhaps the code, of this folder.
+worktree_setup = ""
+# These have to exist, be filled in and be looked at every so many days. The `docs`
+# check says how. `docs_follow`: if a file on the left changes, so must the document.
+required_docs = ["AGENTS.md", "REVIEW.md", "ARCHITECTURE.md", ".github/ISSUE_TEMPLATE/agent-task.md"]
+docs_max_age_days = 90
+docs_follow = [".importlinter -> ARCHITECTURE.md", "importlinter.toml -> ARCHITECTURE.md"]
+
+# --- fast tier: runs every time the agent stops ---
+
+[[check]]
+name = "types"
+tier = "fast"
+run = "pyright --warnings" # warnings fail too
+fix = "Correct the annotation or the code. Narrow Optional values with an explicit check. Do not use Any, cast() or `# type: ignore` to silence an error."
+
+[[check]]
+name = "lint"
+tier = "fast"
+run = "ruff check . --extend-exclude ./agent" # only the root agent/, not src/agent/
+fix = "Run `ruff check --fix . --extend-exclude ./agent`, then fix the rest by hand. Do not add `# noqa` or change the Ruff settings."
+
+# `ruff format` has --extend-exclude since Ruff 0.16. With an older Ruff, drop the
+# flag here and in the hint, and rely on extend-exclude in pyproject.toml.
+[[check]]
+name = "format"
+tier = "fast"
+run = "ruff format --check . --extend-exclude ./agent"
+fix = "Run `ruff format . --extend-exclude ./agent`. Do not format by hand or add `# fmt: off`."
+
+# All tests. If they are too slow for the fast tier, change this check to
+# `tier = "full"` and enable the faster one below it.
+[[check]]
+name = "tests"
+tier = "fast"
+run = "pytest -q"
+fix = "Read the assertion and fix the code it covers. Change the test only if the brief changed the behaviour. Do not delete it, skip it, mark it xfail or loosen the assertion."
+
+# Runs only the tests that your changes affect (`uv add --dev pytest-testmon`, and
+# add .testmondata* to .gitignore).
+# CAVEAT: testmon follows Python code only. When a data file, template or other
+# non-Python input changes, it does not rerun the tests that read it, so this can
+# pass while tests fail. Use it only with all tests in the full tier.
+#
+# [[check]]
+# name = "affected-tests"
+# tier = "fast"
+# run = "pytest -q --testmon"
+# fix = "Read the assertion and fix the code it covers. Do not delete the test, skip it, mark it xfail or loosen the assertion."
+
+[[check]]
+name = "tamper"
+tier = "fast"
+run = "uv run --no-cache --no-project --python 3.13 agent/kit/cli.py tamper"
+fix = "Restore the tests and fix the code they cover. If the change is intended, stop and ask a person to approve it in agent/tamper-allow.toml. Do not edit that file or disguise the change."
+
+[[check]]
+name = "docs" # AGENTS.md, REVIEW.md, ARCHITECTURE.md, issue and pull request templates
+tier = "fast"
+run = "uv run --no-cache --no-project --python 3.13 agent/kit/cli.py docs"
+fix = "Missing document or map out of step: run `uv run --no-cache --no-project --python 3.13 agent/kit/cli.py docs --write`, then replace each TODO with what is true in the code. Named thing is gone: correct that line. Overdue, or its subject changed: read the document against the code, correct it, then run the same with `docs --checked FILE`. Do not run that without reading. Do not change what a rule demands: propose that to the user."
+
+# --- full tier: runs in CI and before a pull request ---
+
+# Add contracts first ([tool.importlinter] in pyproject.toml, or .importlinter):
+# without them this fails. List today's violations in the contract's
+# `ignored_imports` (import-linter 2.18 or newer); only new ones fail then (see agent/docs/structure.md). Then
+# make it blocking.
+[[check]]
+name = "import-boundaries"
+tier = "full"
+blocking = false
+run = "lint-imports"
+fix = "Remove the import that crosses the boundary: move the code to the layer that may use it, or pass the dependency in. Do not edit the contracts or add ignored imports. If it says `No matches for ignored import`, you removed a known violation. Delete that line if it is in pyproject.toml; if the file is protected, ask a person to delete exactly that line."
+
+[[check]]
+name = "dead-code"
+tier = "full"
+blocking = false
+run = "vulture src tests --min-confidence 80"
+fix = "Delete the unused code you added. If a framework calls it by name, say so; do not invent a use for it."
+
+[[check]]
+name = "dependencies"
+tier = "full"
+blocking = false
+run = "deptry ."
+fix = "Declare each package you import and remove the ones you do not use. Do not add names to deptry's ignore lists."
+
+# Replace PKG with your package name, then enable this. For libraries.
+[[check]]
+name = "api-compatibility"
+tier = "full"
+enabled = false
+blocking = false
+run = "griffe check -s src PKG -a origin/main"
+fix = "You changed the public API in a breaking way. Keep the old name or signature and deprecate it, or say in the pull request that this is breaking."
+
+# Name the modules worth this cost, then enable it; mutmut has no option to
+# mutate only a diff.
+# DO NOT TRUST THE EXIT CODE: `mutmut run` exits 0 even when mutants survive, so
+# this check passes whatever it finds and shows the agent nothing. Read
+# `mutmut results`, or run `mutmut export-cicd-stats` and read "survived" in
+# mutants/mutmut-cicd-stats.json. mutmut does not run on native Windows; use WSL.
+[[check]]
+name = "mutation"
+tier = "full"
+enabled = false
+blocking = false
+run = 'mutmut run "pkg.module*"'
+timeout_seconds = 1800
+fix = "Run `mutmut results`. Each survivor is a change that no test noticed; see it with `mutmut show NAME` and add an assertion that fails for it. Do not add `# pragma: no mutate`."
+
+# Runs the tests this branch changed in a temporary copy, with and without the rest of the
+# change. A test that passes without it says nothing about it. Enable it when `test_command`
+# works in a fresh copy (see `worktree_setup`). Keep it non-blocking: a refactoring, or a new
+# test of old code, fails it with good reason.
+[[check]]
+name = "prove"
+tier = "full"
+enabled = false
+blocking = false
+run = "uv run --no-cache --no-project --python 3.13 agent/kit/cli.py prove"
+timeout_seconds = 1800
+fix = "NOT PROVED: a changed test should fail without your change. Assert what the change does, not only that it runs. For a refactoring, or a test of old behaviour, say in the pull request that this is why. Could not be judged: make the tests pass first."
+
+[[check]]
+name = "ast-grep-scan" # house rules in agent/rules/
+tier = "full"
+blocking = false       # make it true once ast-grep is installed for everyone
+run = 'ast-grep scan -c agent/sgconfig.yml --globs "!agent/**"' # your code, not the harness
+fix = "Follow the note printed under each finding. Do not add an ast-grep-ignore comment or edit agent/rules/."

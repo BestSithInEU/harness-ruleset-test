@@ -1,0 +1,31 @@
+# Optional; `init --with-mise` installs it. mise installs the pinned tools; every
+# task below is one plain command that also works without mise.
+# First use, for everyone who clones the repository: `mise trust`, then
+# `mise install` (writes mise.lock; commit it). Until this file is trusted, tools
+# that mise provides do not start here. If uv is one of them,
+# the hooks need python3 3.11 or newer instead.
+# `lockfile = true` makes later installs use the locked versions.
+
+[settings]
+lockfile = true
+
+[tools]
+ast-grep = "0.51.4"
+python = "3.13"
+uv = "0.14.0"
+
+[tasks.setup]
+description = "Install pinned tools (needs a committed mise.lock)"
+run = "mise install --locked"
+
+[tasks.check]
+description = "Fast tier"
+run = "uv run --no-cache --no-project --python 3.13 agent/kit/cli.py check --tier fast"
+
+[tasks.check-full]
+description = "Full tier"
+run = "uv run --no-cache --no-project --python 3.13 agent/kit/cli.py check --tier full"
+
+[tasks.evidence]
+description = "Print the evidence section for a pull request"
+run = "uv run --no-cache --no-project --python 3.13 agent/kit/cli.py evidence"

@@ -1,0 +1,61 @@
+# How much autonomy the agent has, per type of task.
+#
+# This file is data for humans today. No code reads it and nothing enforces it:
+# setting "agent-auto-merge" here does not turn on auto-merge.
+#
+# level is one of:
+#   "human-driven"       a human makes the decisions and steers the session
+#   "agent-with-review"  the agent works alone; a human reviews and merges
+#   "agent-auto-merge"   the change merges when CI passes, without human review
+#
+# promote_after is the number of consecutive pull requests of that type merged
+# without a human editing them. The numbers are starting guesses. Tune them.
+# 0 means: do not promote.
+#
+# Change a level through a reviewed pull request that links to the evidence.
+
+version = 1
+
+[demotion]
+# One escaped defect or one revert demotes the task type the same day.
+# The count of consecutive pull requests then starts again from zero.
+escaped_defects = 1
+reverts = 1
+when = "same day"
+to = "one level down"
+
+[[task]]
+name = "dependency-update"
+level = "agent-with-review"
+promote_after = 20
+evidence = "Full tier passes. Lockfile and manifest changes only."
+
+[[task]]
+name = "failing-build-fix"
+level = "agent-with-review"
+promote_after = 20
+evidence = "Full tier passes. tamper reports no findings."
+
+[[task]]
+name = "bug-reproduction-test"
+level = "agent-with-review"
+promote_after = 20
+evidence = "The new test fails for the reported reason. Test files only."
+
+[[task]]
+name = "small-bug-fix"
+level = "agent-with-review"
+promote_after = 30
+evidence = "A test fails before the fix and passes after it. Full tier passes."
+
+[[task]]
+name = "feature"
+level = "human-driven"
+promote_after = 10
+evidence = "Every done-when item in the brief is met. Full tier passes."
+
+[[task]]
+name = "schema-or-auth-change"
+level = "human-driven"
+promote_after = 0
+evidence = "Human-approved plan (agent/templates/plan.md). Full tier passes."

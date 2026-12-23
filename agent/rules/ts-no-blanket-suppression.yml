@@ -1,0 +1,30 @@
+# Works without any ESLint config, and also catches an eslint-disable that names no rule.
+id: ts-no-blanket-suppression
+language: TypeScript
+severity: error
+message: "This comment hides every error it covers."
+note: >-
+  Fix the error. If the types really are wrong, use `@ts-expect-error` followed
+  by the reason, so it fails once it is no longer needed. For ESLint, name the
+  rule and give a reason: `eslint-disable-next-line rule-name -- why`.
+rule:
+  kind: comment
+  any:
+    - regex: '^(//+|/\*+)\s*@ts-(ignore|nocheck)\b'
+    - regex: '^(//+|/\*+)\s*@ts-expect-error\s*(\*/)?\s*$'
+    - regex: '^(//+|/\*+)\s*eslint-disable(-next-line|-line)?\s*(--[\s\S]*)?(\*/)?\s*$'
+---
+id: ts-no-blanket-suppression-tsx
+language: Tsx
+severity: error
+message: "This comment hides every error it covers."
+note: >-
+  Fix the error. If the types really are wrong, use `@ts-expect-error` followed
+  by the reason, so it fails once it is no longer needed. For ESLint, name the
+  rule and give a reason: `eslint-disable-next-line rule-name -- why`.
+rule:
+  kind: comment
+  any:
+    - regex: '^(//+|/\*+)\s*@ts-(ignore|nocheck)\b'
+    - regex: '^(//+|/\*+)\s*@ts-expect-error\s*(\*/)?\s*$'
+    - regex: '^(//+|/\*+)\s*eslint-disable(-next-line|-line)?\s*(--[\s\S]*)?(\*/)?\s*$'

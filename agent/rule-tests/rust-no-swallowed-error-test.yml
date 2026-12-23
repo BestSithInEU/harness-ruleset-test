@@ -1,0 +1,24 @@
+id: rust-no-swallowed-error
+valid:
+  - |
+    fn f(r: Result<u8, E>) -> Result<u8, E> { let v = r?; Ok(v) }
+  - |
+    fn f(r: Result<u8, E>) { match r { Ok(v) => g(v), Err(e) => log(e) } }
+  - |
+    fn f(r: Result<u8, E>) { match r { Ok(v) => g(v), Err(E::Closed) => {} , Err(e) => log(e) } }
+  - |
+    fn f(r: Result<u8, E>) {
+        match r {
+            Ok(v) => g(v),
+            Err(_) => {
+                // the peer hung up; nothing left to send
+            }
+        }
+    }
+  - |
+    fn f(r: Option<u8>) { match r { Some(v) => g(v), None => {} } }
+invalid:
+  - |
+    fn f(r: Result<u8, E>) { match r { Ok(v) => g(v), Err(_) => {} } }
+  - |
+    fn f(r: Result<u8, E>) { match r { Ok(v) => g(v), Err(_e) => (), } }

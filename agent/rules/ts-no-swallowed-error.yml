@@ -1,0 +1,62 @@
+# ESLint's no-empty covers catch blocks only, not .catch(() => {}).
+id: ts-no-swallowed-error
+language: TypeScript
+severity: error
+message: "This handler throws the error away."
+note: >-
+  Handle the error or let it propagate. If ignoring it is correct, say why in a
+  comment inside the braces. Do not return a made-up default to hide a failure.
+rule:
+  any:
+    - kind: catch_clause
+      has:
+        field: body
+        regex: '^\{\s*\}$'
+    - kind: call_expression
+      all:
+        - has:
+            field: function
+            kind: member_expression
+            has:
+              field: property
+              regex: '^catch$'
+        - has:
+            field: arguments
+            has:
+              any:
+                - kind: arrow_function
+                - kind: function_expression
+              has:
+                field: body
+                regex: '^(\{\s*\}|undefined|null)$'
+---
+id: ts-no-swallowed-error-tsx
+language: Tsx
+severity: error
+message: "This handler throws the error away."
+note: >-
+  Handle the error or let it propagate. If ignoring it is correct, say why in a
+  comment inside the braces. Do not return a made-up default to hide a failure.
+rule:
+  any:
+    - kind: catch_clause
+      has:
+        field: body
+        regex: '^\{\s*\}$'
+    - kind: call_expression
+      all:
+        - has:
+            field: function
+            kind: member_expression
+            has:
+              field: property
+              regex: '^catch$'
+        - has:
+            field: arguments
+            has:
+              any:
+                - kind: arrow_function
+                - kind: function_expression
+              has:
+                field: body
+                regex: '^(\{\s*\}|undefined|null)$'

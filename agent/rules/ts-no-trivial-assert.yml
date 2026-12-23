@@ -1,0 +1,32 @@
+# Neither TypeScript nor Vitest reports this.
+id: ts-no-trivial-assert
+language: TypeScript
+severity: error
+message: "This assertion compares a constant with itself, so it tests nothing."
+note: >-
+  Assert on a value the code under test produced. If you cannot write a real
+  assertion yet, leave the test out and say so; do not add a placeholder.
+rule:
+  any:
+    - pattern: expect(true).toBe(true)
+    - pattern: expect(true).toEqual(true)
+    - pattern: expect(true).toBeTruthy()
+    - pattern: expect(false).toBe(false)
+    - pattern: expect(false).toBeFalsy()
+    - pattern: expect(1).toBe(1)
+---
+id: ts-no-trivial-assert-tsx
+language: Tsx
+severity: error
+message: "This assertion compares a constant with itself, so it tests nothing."
+note: >-
+  Assert on a value the code under test produced. If you cannot write a real
+  assertion yet, leave the test out and say so; do not add a placeholder.
+rule:
+  any:
+    - pattern: expect(true).toBe(true)
+    - pattern: expect(true).toEqual(true)
+    - pattern: expect(true).toBeTruthy()
+    - pattern: expect(false).toBe(false)
+    - pattern: expect(false).toBeFalsy()
+    - pattern: expect(1).toBe(1)

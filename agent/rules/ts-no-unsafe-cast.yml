@@ -1,0 +1,30 @@
+# typescript-eslint reports `as any` only if its config is on, and never `as unknown as T`.
+id: ts-no-unsafe-cast
+language: TypeScript
+severity: error
+message: "This cast switches type checking off."
+note: >-
+  Fix the type at its source, narrow the value with a type guard, or validate
+  external data with a schema. Do not swap `as any` for `as unknown as T` or for
+  a suppression comment.
+rule:
+  any:
+    - kind: as_expression
+      regex: '\bas\s+any(\s*\[\s*\])*$'
+    - pattern: $VALUE as unknown as $TYPE
+    - kind: type_assertion
+      regex: '^<\s*any\s*>'
+---
+id: ts-no-unsafe-cast-tsx
+language: Tsx
+severity: error
+message: "This cast switches type checking off."
+note: >-
+  Fix the type at its source, narrow the value with a type guard, or validate
+  external data with a schema. Do not swap `as any` for `as unknown as T` or for
+  a suppression comment.
+rule:
+  any:
+    - kind: as_expression
+      regex: '\bas\s+any(\s*\[\s*\])*$'
+    - pattern: $VALUE as unknown as $TYPE
