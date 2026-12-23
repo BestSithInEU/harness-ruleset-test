@@ -20,7 +20,7 @@
 version = 1
 
 [settings]
-max_hook_rounds = 3         # times the stop hook may send the agent back
+max_hook_rounds = 6         # times the stop hook may send the agent back
 # The agent would kill the stop hook after 300 seconds (the timeout in
 # .claude/settings.json and .codex/hooks.json). So it answers 10 seconds before
 # that, and work that is not checked by then ends as UNVERIFIED.
