@@ -1,0 +1,55 @@
+# After a review, runs harness-guard again for that commit, so that nobody has to press
+# "Re-run failed jobs". Also after an approval was withdrawn: the check then turns red.
+#
+# `workflow_run` takes this file from the default branch. It may write, so it must never
+# check out or run anything of a pull request, and must not use `${{ }}` inside `run:`.
+# It decides nothing: harness-guard looks for the approval itself. The worst that a forged
+# harness-review can do is to make the same checks run once more.
+name: harness-rerun
+
+on:
+  workflow_run:
+    workflows: [harness-review]
+    types: [completed]
+
+permissions:
+  actions: write
+
+concurrency:
+  group: harness-rerun-${{ github.event.workflow_run.head_sha }}
+
+jobs:
+  rerun:
+    name: harness-rerun
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Run harness-guard again for the reviewed commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          runs="repos/$GITHUB_REPOSITORY/actions/runs"
+          latest() { # workflow file, event -> id of its newest run for the commit
+            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$1/runs?head_sha=$SHA&event=$2&per_page=1" --jq '.workflow_runs[0].id // empty'
+          }
+          guard=$(latest harness-guard.yml pull_request_target)
+          if [ -z "$guard" ]; then
+            echo "harness-guard has not run for $SHA, so there is nothing to repeat."
+            exit 0
+          fi
+          for _ in $(seq 60); do # it may still be running
+            [ "$(gh api "$runs/$guard" --jq .status)" = completed ] && break
+            sleep 5
+          done
+          gh api --method POST "$runs/$guard/rerun"
+          echo "harness-guard runs again: $guard"
+
+          # check-full asks for the same approval if a change relaxes a rule. Only then again.
+          ci=$(latest ci.yml pull_request)
+          [ -n "$ci" ] || exit 0
+          waits=$(gh api "$runs/$ci/jobs" --jq '[.jobs[].steps[]? | select(.name == "Approval, if it does not pass by those rules" and .conclusion == "failure")] | length')
+          if [ "$waits" != 0 ]; then
+            gh api --method POST "$runs/$ci/rerun-failed-jobs"
+            echo "check-full runs again: $ci"
+          fi

@@ -1,0 +1,17 @@
+# Tells harness-rerun.yml that a review came in or was withdrawn. It does nothing itself:
+# GitHub runs this file in the pull request's own version, so it must have no permissions.
+name: harness-review
+
+on:
+  pull_request_review:
+    types: [submitted, dismissed]
+
+permissions: {}
+
+jobs:
+  note:
+    name: harness-review
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "harness-rerun.yml on the default branch does the rest"
