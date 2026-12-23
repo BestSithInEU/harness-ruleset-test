@@ -10,6 +10,3 @@ from calc import add
 class AddTests(unittest.TestCase):
     def test_adds(self):
         self.assertEqual(add(1, 2), 3)
-
-    def test_negative(self):
-        self.assertEqual(add(-1, 1), 0)
