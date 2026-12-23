@@ -144,8 +144,9 @@ class _Call:
         self.fail("it took too long, and the agent would have gone on without an answer")
         # The answer is out. Stop a check that still runs; cli.py turns the signal into
         # an exception. Then end, whatever happens.
-        if hasattr(signal, "pthread_kill") and callable(signal.getsignal(signal.SIGTERM)):
-            signal.pthread_kill(threading.main_thread().ident, signal.SIGTERM)
+        main_id = threading.main_thread().ident
+        if main_id is not None and hasattr(signal, "pthread_kill") and callable(signal.getsignal(signal.SIGTERM)):
+            signal.pthread_kill(main_id, signal.SIGTERM)
             threading.main_thread().join(5)
         os._exit(0)
 
@@ -199,7 +200,7 @@ def _stop(data: adapters.HookInput) -> tuple[str, str]:
     if data.continuation_known and not data.continuation:
         counter.unlink(missing_ok=True)
 
-    places, messages, lost, here = _workplaces(data)
+    places, messages, lost, here = _workplaces(data, stopping=True)
     if not places:
         _write_marker(ROOT, data.session_id, "\n".join(messages))
     failing: list[tuple[Path, dict]] = []
@@ -279,18 +280,27 @@ def _release(root: Path, data: adapters.HookInput, record: dict, blocks: int) ->
         message = (f"work is UNVERIFIED: checks in another folder used up the time, so these did not "
                    f"run ({names[:300]}). They run at the next stop.")
         _write_marker(root, data.session_id, message, record.get("tree"))
+        _set_unverified(data.session_id, [root], [])
     else:
         message = (f"work is UNVERIFIED: fast checks still not passing after {blocks} "
                    f"rounds ({names[:300]}). A human must look.")
-        _write_marker(root, data.session_id, message, record.get("tree"))
-        _released_path(root).write_text(
-            json.dumps({"tree": record.get("tree"), "bases": record.get("bases"),
-                        "message": message}), encoding="utf-8")
-    _set_unverified(data.session_id, [root], [])
+        _record_release(root, data.session_id, record, message)
     return message
 
 
-def _workplaces(data: adapters.HookInput) -> tuple[list[Path], list[str], list[Path], Path | None]:
+def _record_release(root: Path, session_id: str, record: dict, message: str) -> None:
+    """Remember both the session that may not push and the tree that need not be checked again."""
+    _write_marker(root, session_id, message, record.get("tree"))
+    _set_unverified(session_id, [root], [])
+    released = {"tree": record.get("tree"), "bases": record.get("bases"), "message": message}
+    if record.get("valid_through"):
+        released["valid_through"] = record["valid_through"]
+    _released_path(root).write_text(json.dumps(released), encoding="utf-8")
+
+
+def _workplaces(
+    data: adapters.HookInput, *, stopping: bool = False,
+) -> tuple[list[Path], list[str], list[Path], Path | None]:
     """Where this session edited files since they last passed, and where it is now;
     messages about places that cannot be checked; those that are not there any more;
     and where the agent is.
@@ -303,6 +313,11 @@ def _workplaces(data: adapters.HookInput) -> tuple[list[Path], list[str], list[P
     depth = _depth_in_repository(ROOT)
     known = [root for root in fingerprint.worktrees(ROOT, with_harness=False)
              if root == ROOT or [root, *root.parents][depth].is_dir()]
+    if stopping and len(known) > 1 and _shell_state(data.session_id).is_file():
+        # An interrupted command has no after hook. A background one may write after it.
+        with _watch(data.session_id, _configured_protection(ROOT)[0]) as watch:
+            for root in watch.pending_changes(known):
+                _note_workplace(data.session_id, root)
     edited = _read_workplaces(data.session_id)
     places = [root for root in known if str(root) in edited]
     lost = [Path(name) for name in sorted(set(edited) - {str(root) for root in known} - {str(ROOT)})]
@@ -395,7 +410,7 @@ def _judge(root: Path, data: adapters.HookInput, budget: float) -> tuple[str, di
         # The agent cannot fix this: the registry belongs to people.
         message = ("work is UNVERIFIED: no checks are enabled in the fast tier of "
                    "agent/checks.toml. A human must look.")
-        _write_marker(root, data.session_id, message, record.get("tree"))
+        _record_release(root, data.session_id, record, message)
         return message, None
     return "", record
 
@@ -521,28 +536,36 @@ def _pretool(data: adapters.HookInput) -> tuple[str, str]:
     root = ROOT
     base = root / data.cwd if data.cwd else root
     places = _edited_worktrees(data, base)
-    targets = [relative for place in {root, *places} for raw in data.file_paths
-               for relative in _repo_forms(raw, place, base)]
+    targets = {place: [relative for raw in data.file_paths for relative in _repo_forms(raw, place, base)]
+               for place in {root, *places}}
 
     # First, so that a registry that does not load cannot open these.
-    for relative in targets:
-        if is_protected(relative, BUILT_IN_PROTECTED):
-            return "block", _protected_reason(relative)
+    for paths in targets.values():
+        for relative in paths:
+            if is_protected(relative, BUILT_IN_PROTECTED):
+                return "block", _protected_reason(relative)
 
     protected, warning = _configured_protection(root)
-    for relative in targets:
-        if is_protected(relative, protected):
-            return "block", " ".join([_protected_reason(relative), warning]).strip()
+    for place, paths in targets.items():
+        entries, local_warning = _protection_at(place, protected)
+        warning = warning or local_warning
+        for relative in paths:
+            if is_protected(relative, entries):
+                return "block", " ".join([_protected_reason(relative), warning]).strip()
     for place in places:
         _remember_base(place)
         _note_work(data, place)
     return "allow", warning
 
 
-def _note_work(data: adapters.HookInput, place: Path) -> None:
+def _should_check(data: adapters.HookInput, place: Path) -> bool:
     # A subagent's own worktree is for its parent to judge and merge. Claude Code
     # calls it agent-<id>.
-    if not (data.subagent and place != ROOT and re.search(r"/\.claude/worktrees/agent-", place.as_posix())):
+    return not (data.subagent and place != ROOT and re.search(r"/\.claude/worktrees/agent-", place.as_posix()))
+
+
+def _note_work(data: adapters.HookInput, place: Path) -> None:
+    if _should_check(data, place):
         with contextlib.suppress(Exception):  # no reason to hold up the work
             _note_workplace(data.session_id, place)
 
@@ -591,6 +614,15 @@ def _configured_protection(root: Path) -> tuple[list[str], str]:
     except util.HarnessError as exc:
         return registry.Settings().protected_paths, (
             f"The edit guard uses the default protected paths: {str(exc)[:300]}")
+
+
+def _protection_at(place: Path, trusted: list[str]) -> tuple[list[str], str]:
+    """A worktree may protect more paths, but cannot weaken the session's rules."""
+    # A branch without the harness has no rules of its own to add.
+    if place == ROOT or not (place / "agent" / "checks.toml").is_file():
+        return trusted, ""
+    local, warning = _configured_protection(place)
+    return list(dict.fromkeys([*trusted, *local])), warning
 
 
 def _relative_forms(raw: str, root: Path, base: Path) -> set[str]:
@@ -691,9 +723,13 @@ def _shell_before(data: adapters.HookInput) -> tuple[str, str]:
         return "block", " ".join([
             f"This command would change {found}, so it did not run.", _protected_reason(found), warning]).strip()
     here = _worktree_of(base, known)
-    trees = _named_trees(data.command, actions, here, known)
+    named = _named_trees(data.command, actions, here, known)
+    watched = list(dict.fromkeys([ROOT, *named]))
+    for root in watched:
+        _remember_base(root)  # the command may edit and commit before the first check
+    trees = {str(root): shellguard.tree_state(root) for root in named if _should_check(data, root)}
     with contextlib.suppress(Exception), _watch(data.session_id, protected) as watch:
-        watch.before(data.call_id, [ROOT, *([here] if here and here != ROOT else [])], data.background or actions.background,
+        watch.before(data.call_id, watched, data.background or actions.background,
                      re.search(r"kit[/\\]cli\.py\W+check\b|\bmise\b.*\bcheck", data.command) is not None, trees)
     return "allow", ""
 
@@ -713,12 +749,18 @@ def _shell_after(data: adapters.HookInput) -> tuple[str, str]:
     return ("note", _rules_text(news)) if news else ("allow", "")
 
 
+def _shell_state(session_id: str) -> Path:
+    return _hook_dir(ROOT) / f"{_safe_name(session_id)}.shell.json"
+
+
 def _watch(session_id: str, protected: list[str]):
     import shellguard
 
-    return shellguard.Watch(
-        _hook_dir(ROOT) / f"{_safe_name(session_id)}.shell.json",
-        lambda root: shellguard.protected_files(root, protected, lambda name: is_protected(name, protected)))
+    def snapshot(root: Path) -> dict[str, str]:
+        entries, _ = _protection_at(root, protected)
+        return shellguard.protected_files(root, entries, lambda name: is_protected(name, entries))
+
+    return shellguard.Watch(_shell_state(session_id), snapshot)
 
 
 def _known_worktrees() -> list[Path]:
@@ -734,13 +776,16 @@ def _written_rule(data: adapters.HookInput, actions, places: list[Path], protect
     """The first protected file that the text of the command says it changes."""
     import shellguard
 
-    entries = [*BUILT_IN_PROTECTED, *protected]
+    rules: dict[Path, list[str]] = {}
     for write in actions.writes:
         for path in shellguard.resolved(write):
             for place in places:
                 for relative in _repo_forms(path, place, place):
                     if re.fullmatch(r"\.claude/worktrees(/[^/]*)?", relative):
                         continue  # a worktree as a whole is work, not a rule
+                    if place not in rules:
+                        rules[place] = [*BUILT_IN_PROTECTED, *_protection_at(place, protected)[0]]
+                    entries = rules[place]
                     if is_protected(relative, entries):
                         if not (write.removes and _is_new_here(data, place, relative)):
                             return relative
@@ -757,7 +802,7 @@ def _written_rule(data: adapters.HookInput, actions, places: list[Path], protect
 def _is_new_here(data: adapters.HookInput, place: Path, relative: str) -> bool:
     """A file that a command added, as this hook told the agent, may be taken away again."""
     with contextlib.suppress(OSError, ValueError, AttributeError):
-        state = json.loads((_hook_dir(ROOT) / f"{_safe_name(data.session_id)}.shell.json").read_text(encoding="utf-8"))
+        state = json.loads(_shell_state(data.session_id).read_text(encoding="utf-8"))
         old = state["roots"].get(str(place), {}).get("files", {})
         there = _files_in(place, relative)
         return bool(there) and all(name in state["reported"].get(str(place), {}) and name not in old for name in there)
@@ -772,17 +817,14 @@ def _files_in(place: Path, relative: str) -> list[str]:
             for folder, _, names in os.walk(place / relative) for name in names]
 
 
-def _named_trees(command: str, actions, here: Path | None, known: list[Path]) -> dict[str, str]:
-    """The present state of the worktrees that this command may work in, to see
-    afterwards whether it did. With one worktree there is nothing to find out."""
-    import shellguard
-
+def _named_trees(command: str, actions, here: Path | None, known: list[Path]) -> list[Path]:
+    """Worktrees this command may work in. With one there is nothing to find out."""
     if len(known) < 2:
-        return {}
+        return []
     roots = {here} if here else set()
     roots |= {root for root in known if f"{root}/" in command + "/" and root != ROOT}
     roots |= {_worktree_of(base / word, known) for word, base in actions.paths[:50] if base and "\0" not in word}
-    return {str(root): shellguard.tree_state(root) for root in roots if root and root.is_dir()}
+    return [root for root in known if root in roots and root.is_dir()]
 
 
 def _rules_text(changed: dict[str, list[str]]) -> str:
@@ -800,7 +842,7 @@ def _rules_text(changed: dict[str, list[str]]) -> str:
 
 def _changed_rules(data: adapters.HookInput, checked: list[Path]) -> tuple[dict[str, list[str]], list[str]]:
     """Protected files that are still changed; and messages about changes at other times."""
-    path = _hook_dir(ROOT) / f"{_safe_name(data.session_id)}.shell.json"
+    path = _shell_state(data.session_id)
     if not path.is_file():
         return {}, []  # no command ran, or these hooks are not set up
     try:
@@ -849,7 +891,7 @@ def _read_unverified(session_id: str) -> list[str]:
 def _is_distrusted(root: Path, session_id: str) -> bool:
     """Whether the record of the last check was written by a command that ran no check.
     That may be a script which does run it, so nobody is told; the check just runs again."""
-    path = _hook_dir(ROOT) / f"{_safe_name(session_id)}.shell.json"
+    path = _shell_state(session_id)
     try:
         digest = json.loads(path.read_text(encoding="utf-8"))["distrusted"].get(str(root))
     except (OSError, ValueError, KeyError, TypeError, AttributeError):

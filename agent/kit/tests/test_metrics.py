@@ -16,7 +16,7 @@ import metrics  # noqa: E402  # needs the path set above
 NOW = datetime(2026, 12, 1, tzinfo=timezone.utc)
 
 
-def pr(number, title="Add thing", created="2026-10-01T00:00:00Z", merged="2026-10-02T00:00:00Z",
+def pr(number, title="Add thing", created="2026-10-01T00:00:00Z", merged: str | None = "2026-10-02T00:00:00Z",
        body="", login="alice", labels=()):
     return {
         "number": number, "title": title, "body": body, "createdAt": created, "mergedAt": merged,

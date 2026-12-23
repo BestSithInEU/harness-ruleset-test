@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import posixpath
@@ -12,6 +13,7 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import quote, urlsplit
 
 import fingerprint
 import registry
@@ -26,6 +28,7 @@ HOOK_FILES = (CLAUDE_HOOKS, CODEX_HOOKS)
 CLAUDE_LOCAL = ".claude/settings.local.json"
 WORKFLOW = ".github/workflows/ci.yml"
 GUARD = ".github/workflows/harness-guard.yml"
+ACTIONS_APP_ID = 15368  # github.com only. An Enterprise Server can have a different id.
 SOLO_RULESET = ".github/ruleset-solo.json"
 OPTIONAL_DIR = "agent/install-optional"
 PRE_PUSH = f"{OPTIONAL_DIR}/pre-push"
@@ -121,40 +124,89 @@ def _gh(root: Path, *args: str) -> Any:
 
 def _check_github(root: Path) -> str:
     """Whether GitHub enforces what the rest only advises: "yes", "partly", "no" or "unknown"."""
-    guard = (root / GUARD).is_file()
     try:
-        repo = _gh(root, "repo", "view", "--json", "nameWithOwner,defaultBranchRef")
+        repo = _gh(root, "repo", "view", "--json", "nameWithOwner,defaultBranchRef,visibility,url")
         name, branch = repo["nameWithOwner"], repo["defaultBranchRef"]["name"]
-        rules = _gh(root, "api", f"repos/{name}/rules/branches/{branch}")
-        classic = _gh(root, "api", f"repos/{name}/branches/{branch}").get("protected") is True
+        host = urlsplit(repo["url"]).netloc.lower()
+        if not host:
+            raise HarnessError("cannot identify the GitHub host")
+        app = ACTIONS_APP_ID
+        if host != "github.com":
+            app = _gh(root, "api", "apps/github-actions", "--hostname", host)["id"]
+        if type(app) is not int or app <= 0:
+            raise HarnessError(f"cannot identify the GitHub Actions app on {host}")
+        ref = quote(branch, safe="")
+        rules = _gh(root, "api", f"repos/{name}/rules/branches/{ref}", "--hostname", host)
+        classic = _gh(root, "api", f"repos/{name}/branches/{ref}", "--hostname", host).get("protected") is True
     except (HarnessError, ValueError, KeyError, TypeError) as exc:
         _say("warn", f"GitHub: could not be asked: {exc}")
         return "unknown"
-    problems = github_problems(rules, classic, guard)
+    problems = github_problems(rules, classic, app)
+    public = repo.get("visibility") == "PUBLIC" and host == "github.com"
+    if public:
+        _say("note", "GitHub: confirm the Actions event policy allows pull_request_target and check harness-guard "
+                     "on a test pull request (setup step 8)")
+    if not (root / GUARD).is_file():
+        problems.append(f"{GUARD} is missing locally")
+    elif problem := _guard_run_problem(root, name, public, host):
+        problems.append(problem)
+    _check_bypass(root, name, rules, host)
+    try:
+        errors = _gh(root, "api", f"repos/{name}/codeowners/errors", "--hostname", host)["errors"]
+        if errors:
+            lines = sorted({error.get("line", 0) for error in errors})
+            problems.append(f"CODEOWNERS has lines that GitHub ignores: {', '.join(map(str, lines[:10]))}; "
+                            "the owner may not exist or may lack write access")
+    except (HarnessError, ValueError, KeyError, TypeError) as exc:
+        problems.append(f"could not verify CODEOWNERS: {exc}")
     for problem in problems:
         _say("warn", f"GitHub: {branch}: {problem}")
+    if not problems and not _local_gate_ready(root):
+        _say("warn", "GitHub: the required rules exist, but the local workflows, approvers or owners need attention")
+        return "partly"
     if not problems:
-        _say("ok", f"GitHub: {branch} needs a code owner's approval and check-full{' and harness-guard' * guard}")
-    _check_bypass(root, name, rules)
-    try:
-        errors = _gh(root, "api", f"repos/{name}/codeowners/errors")["errors"]
-    except (HarnessError, ValueError, KeyError, TypeError):
-        errors = []  # no such file on that branch; the local one is looked at by itself
-    if errors:
-        lines = sorted({error.get("line", 0) for error in errors})
-        _say("warn", f"GitHub: {branch}: CODEOWNERS has lines that GitHub ignores: {', '.join(map(str, lines[:10]))}; "
-                     "the owner may not exist or may lack write access")
-    if not problems and not errors:
+        _say("ok", f"GitHub: {branch} requires code-owner review, check-full and harness-guard")
         return "yes"
     if not rules and classic:
         return "unknown"
     return "partly" if any(check.get("context") == "check-full" for check in _required_checks(rules)) else "no"
 
 
-def _check_bypass(root: Path, name: str, rules: list[dict[str, Any]]) -> None:
+def _guard_run_problem(root: Path, name: str, public: bool, host: str) -> str | None:
+    """A merge queue run says nothing about whether the guard starts on ordinary pull requests."""
+    path = f"repos/{name}/actions/workflows/{Path(GUARD).name}"
+    try:
+        state = _gh(root, "api", path, "--hostname", host)["state"]
+        if state != "active":
+            return f"harness-guard is not active on GitHub ({state})"
+        runs = _gh(root, "api", f"{path}/runs?event=pull_request_target&per_page=1",
+                   "--hostname", host)["workflow_runs"]
+        if runs:
+            conclusion = runs[0]["conclusion"]
+            if conclusion not in ("success", "failure"):  # failure can be an ordinary request for approval
+                return f"could not confirm harness-guard ran on the latest pull request ({conclusion or 'in progress'})"
+            # The job and step checks below read the local workflow. A successful run can include
+            # skipped jobs, so it is insufficient if the default branch runs a different workflow.
+            file = _gh(root, "api", f"repos/{name}/contents/{GUARD}", "--hostname", host)
+            if file["encoding"] != "base64":
+                return f"could not read {GUARD} on the default branch"
+            content = base64.b64decode(file["content"]).decode("utf-8").replace("\r\n", "\n")
+            if content != (root / GUARD).read_text(encoding="utf-8"):
+                return f"{GUARD} on the default branch differs from the workflow checked here"
+            return None
+        if public and _gh(root, "api", f"repos/{name}/actions/policies", "--hostname", host,
+                          "-H", "X-GitHub-Api-Version: 2026-03-10")["total_count"] == 0:
+            return ("no harness-guard run or repository Actions policy found. Check inherited policies and "
+                    ".github/actions-policy.json (setup step 8)")
+        return "no pull_request_target run of harness-guard found. Verify it on a test pull request (setup step 8)"
+    except (HarnessError, OSError, ValueError, LookupError, TypeError) as exc:
+        return f"could not verify harness-guard on GitHub: {exc}"
+
+
+def _check_bypass(root: Path, name: str, rules: list[dict[str, Any]], host: str) -> None:
     for number in sorted({rule["ruleset_id"] for rule in rules if rule.get("ruleset_id")}):
         try:
-            may = _gh(root, "api", f"repos/{name}/rulesets/{number}").get("current_user_can_bypass")
+            may = _gh(root, "api", f"repos/{name}/rulesets/{number}", "--hostname", host).get("current_user_can_bypass")
         except (HarnessError, ValueError, AttributeError):
             continue
         if may not in (None, "never"):
@@ -168,7 +220,7 @@ def _required_checks(rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
             for check in (rule.get("parameters") or {}).get("required_status_checks", [])]
 
 
-def github_problems(rules: list[dict[str, Any]], classic: bool, guard: bool = False) -> list[str]:
+def github_problems(rules: list[dict[str, Any]], classic: bool, actions_app: int = ACTIONS_APP_ID) -> list[str]:
     if not rules:
         if classic:
             return ["protected by a classic rule, which is not looked into; compare it with .github/ruleset.json"]
@@ -184,12 +236,12 @@ def github_problems(rules: list[dict[str, Any]], classic: bool, guard: bool = Fa
     elif not any(item.get("require_code_owner_review") and item.get("required_approving_review_count", 0) > 0
                  for item in reviews):
         problems.append("a code owner's approval is not required")
-    for wanted in ("check-full", "harness-guard")[:2 if guard else 1]:
+    for wanted in ("check-full", "harness-guard"):
         checks = [check for check in _required_checks(rules) if check.get("context") == wanted]
         if not checks:
             problems.append(f"the check {wanted} is not required")
-        elif not any(check.get("integration_id") for check in checks):
-            problems.append(f"{wanted} is accepted from anyone with write access, not only from GitHub Actions")
+        elif not any(check.get("integration_id") == actions_app for check in checks):  # rulesets add up
+            problems.append(f"{wanted} must require GitHub Actions as its source (integration_id {actions_app})")
     if reviews and not any(item.get("dismiss_stale_reviews_on_push") or item.get("require_last_push_approval")
                            for item in reviews):
         problems.append("a change can be altered after it was approved")
@@ -236,6 +288,8 @@ def inactive(root: Path, name: str) -> list[str]:
         return hook_problems(root, name)
     if name == WORKFLOW:
         return workflow_problems(root)
+    if name == GUARD:
+        return _guard_problems(root)
     if name in ("AGENTS.md", "CLAUDE.md"):
         return instruction_problems(root, name)
     if name in CODEOWNERS_FILES:
@@ -369,7 +423,7 @@ def _jobs(text: str) -> dict[str, str]:
             if depth <= indent:
                 key = line.split(":")[0].strip().strip("\"'")
                 jobs[key] = []
-            else:
+            elif key is not None:
                 jobs[key].append(line)
     named = {}
     for key, lines in jobs.items():
@@ -392,7 +446,10 @@ def hook_gaps(root: Path, name: str) -> list[str]:
     events = shipped.get("hooks")
     for event in events if isinstance(events, dict) else {}:
         for matcher, hook in harness_hooks(shipped, event, r"[\w-]+"):
-            called = re.search(rf"{HOOK_PATH}\s+([\w-]+)", _command_text(hook))[1]
+            match = re.search(rf"{HOOK_PATH}\s+([\w-]+)", _command_text(hook))
+            if match is None:
+                continue
+            called = match[1]
             installed = [found for found, _ in harness_hooks(ours, event, called)]
             if not installed:
                 gaps.append(f"{event}: {called}")
@@ -403,23 +460,26 @@ def hook_gaps(root: Path, name: str) -> list[str]:
     return list(dict.fromkeys(gaps))
 
 
+def _workflow(text: str) -> tuple[str, dict[str, str]]:
+    start = re.search(r"^[\"']?on[\"']?:(.*(?:\n(?:[ \t#].*)?)*)", text, re.MULTILINE)
+    return re.sub(r"#.*", "", start[1]) if start else "", _jobs(text)
+
+
 def _workflows(root: Path) -> list[tuple[str, dict[str, str]]]:
     """(what starts it, its jobs) for each workflow."""
     folder = root / ".github" / "workflows"
     found = []
     for path in sorted([*folder.glob("*.yml"), *folder.glob("*.yaml")]):
         if path.is_file():
-            text = path.read_text(encoding="utf-8", errors="replace")
-            start = re.search(r"^[\"']?on[\"']?:(.*(?:\n(?:[ \t#].*)?)*)", text, re.MULTILINE)
-            found.append((re.sub(r"#.*", "", start[1]) if start else "", _jobs(text)))
+            found.append(_workflow(path.read_text(encoding="utf-8", errors="replace")))
     return found
 
 
 def _condition(job: str, key: str) -> str | None:
-    """The value of `key` directly under a job."""
+    """The value of `key` directly under a job or step."""
     lines = job.strip("\n").splitlines()
     depth = len(lines[0]) - len(lines[0].lstrip()) if lines else 0
-    values = [m[1] for line in lines if (m := re.match(rf" {{{depth}}}{key}:\s*(.*?)\s*(?: #.*)?$", line))]
+    values = [m[1] for line in lines if (m := re.match(rf" {{{depth}}}[\"']?{key}[\"']?:\s*(.*?)\s*(?: #.*)?$", line))]
     value = re.sub(r"^([\"'])(.*)\1$", r"\2", values[0]) if values else ""
     return re.sub(r"^\$\{\{\s*(.*?)\s*\}\}$", r"\1", value) or None
 
@@ -498,7 +558,7 @@ def sandbox_paths(root: Path, reg: registry.Registry) -> list[str]:
     """What shell commands must not write to. The sandbox takes no wildcards on Linux. A name
     that does not exist is left out: Claude puts an empty file in its place for each command,
     and a tool would take an empty `pytest.ini` for its settings."""
-    found = list(STATE_FOLDERS)
+    found: list[str] = list(STATE_FOLDERS)
     for pattern in reg.settings.protected_paths:
         pattern = re.sub(r"/(\*\*)?$", "", pattern)
         if any(c in pattern for c in "*?["):
@@ -675,30 +735,61 @@ def _check_workflows(root: Path) -> None:
         _say("note", f"CI: {note}")
 
 
-def _check_guard(root: Path, reg: registry.Registry | None) -> None:
-    """The workflow of the base branch that asks for a person's approval of changed rules."""
+def _steps(job: str) -> Iterator[str]:
+    """Individual steps in block style, with their first key aligned with the remaining keys."""
+    first = re.search(r"^ *steps: *(?:#.*)?\n( *)- +", job, re.MULTILINE)
+    if first:
+        for step in re.split(rf"^{first[1]}- ", job[first.start():], flags=re.MULTILINE)[1:]:
+            yield first[1] + "  " + step
+
+
+def _guard_problems(root: Path) -> list[str]:
+    """Check the guard's own job and approval step. A matching job elsewhere cannot stand in for either."""
     if not (root / GUARD).is_file():
-        if (root / _shipped(GUARD)).is_file():
-            _say("warn", f"rules: {GUARD} is missing, so a pull request can relax its own rules; run init")
-        return
+        return [f"{GUARD} is missing, so a pull request can relax its own rules; run init"]
     text = (root / GUARD).read_text(encoding="utf-8", errors="replace")
-    start = next((start for start, jobs in _workflows(root) if "harness-guard" in jobs), None)
+    start, jobs = _workflow(text)
+    job = jobs.get("harness-guard")
     problems = []
-    if start is None:
-        problems.append(f"{GUARD} has no job named harness-guard, the name the ruleset waits for")
-    elif not re.search(r"\bpull_request_target\b", start):
+    if not re.search(r"\bpull_request_target\b", start):
         problems.append(f"{GUARD} does not run on `pull_request_target`, so a pull request can change it")
+    if re.search(r"\b(?:paths|branches)(?:-ignore)?\s*:", start):
+        problems.append(f"{GUARD} filters branches or paths, so it can miss a pull request")
+    if re.search(r"\btypes\s*:", start) and not {"opened", "synchronize", "reopened"} <= set(re.findall(r"\w+", start)):
+        problems.append(f"{GUARD} omits a pull request event. Include opened, synchronize and reopened")
+    if job is None:
+        problems.append(f"{GUARD} has no job named harness-guard, the name the ruleset waits for")
+    else:
+        calls = [step for step in _steps(job) if re.fullmatch(
+            r"""python(?:3(?:\.\d+)?)?\s+["']?(?:\./)?agent/kit/approval\.py["']?""", _condition(step, "run") or "")]
+        if not calls:
+            problems.append("cannot verify that the harness-guard job runs python3 agent/kit/approval.py")
+        for name, block in [("job", job)] + [("approval step", step) for step in calls]:
+            condition = _condition(block, "if")
+            if condition not in (None, "true", "always()"):
+                problems.append(f"harness-guard {name} has `if: {condition}`. Skipping it can count as a pass")
+            if _condition(block, "continue-on-error") not in (None, "false"):
+                problems.append(f"harness-guard {name} has continue-on-error, so a failed approval can be ignored")
+        if not (root / "agent/kit/approval.py").is_file():
+            problems.append("agent/kit/approval.py is missing")
     if "actions/checkout" in text and re.search(r"ref:.*(head\.|head_ref|refs/pull)", text):
         problems.append(f"{GUARD} checks out the pull request's own code, with more rights than it may have; "
                         f"take over {_shipped(GUARD)}")
-    if reg and not reg.settings.approvers:
+    return problems
+
+
+def _check_guard(root: Path, reg: registry.Registry | None) -> None:
+    problems = _guard_problems(root)
+    if reg is None:
+        problems.append("could not read the approvers")
+    elif not reg.settings.approvers:
         problems.append("settings.approvers in agent/checks.toml is empty, so nobody can approve a change to the "
                         "rules; put in the GitHub logins of people")
     for problem in problems:
         _say("warn", f"rules: {problem}")
-    if not problems:
-        _say("ok", "rules: a change to protected files needs the approval of "
-                   f"{' or '.join(reg.settings.approvers) if reg else 'an approver'}")
+    if not problems and reg:
+        _say("ok", "rules: the local harness-guard calls approval.py with approvers "
+                   + " or ".join(reg.settings.approvers))
 
 
 def _check_sandbox(root: Path, reg: registry.Registry | None) -> None:
@@ -755,15 +846,25 @@ def _check_git_hook(root: Path) -> None:
         _say("note", "git: a push does not need a pass of the checks here; `init --with-git-hooks` adds that")
 
 
+def _local_gate_ready(root: Path) -> bool:
+    owners = [name for name in CODEOWNERS_FILES if (root / name).is_file()]
+    try:
+        return bool(len(owners) == 1 and not owner_problems(root, owners[0])
+                    and not workflow_problems(root) and not workflow_notes(root)
+                    and not _guard_problems(root) and registry.load(root).settings.approvers)
+    except (OSError, HarnessError):
+        return False
+
+
 def enforcement(root: Path, github: str | None) -> str:
     """What happens in the end to unfinished work, in plain words."""
     jobs = "".join(text for _, found in _workflows(root) for text in found.values())
     if is_below_top(root) or not re.search(CHECK_CALL, jobs):
         return "local only: the hooks send an agent back, but nothing stops a merge. No CI runs the checks"
     return {
-        "yes": "enforced: GitHub merges only what passed CI and was approved"
-               + (", but see the warnings under CI" if workflow_problems(root) else ""),
-        "partly": "partly enforced: GitHub requires check-full, but see the warnings under GitHub",
+        "yes": "enforced by the ruleset: GitHub requires check-full, harness-guard and code-owner review",
+        "partly": "partly enforced: GitHub requires check-full, but some requirements are missing or unverified. "
+                  "See the warnings above",
         "no": "CI only: a failed check is a red mark, and does not stop a merge",
     }.get(github or "", "CI runs the checks, but whether GitHub requires them is not known here; "
                         "`doctor --github` asks")
@@ -812,15 +913,13 @@ def main(argv: list[str]) -> int:
     root = repo_root()
     code = EXIT_OK
     github: list[str] = []
+    steps = [("python", lambda: _check_python(root)), ("git", lambda: _check_git(root))]
     reg = None
     try:
         reg = registry.load(root)
     except HarnessError as exc:
         code = EXIT_USAGE
         problem = str(exc)
-
-    steps = [("python", lambda: _check_python(root)), ("git", lambda: _check_git(root))]
-    if reg is None:
         steps.append(("registry", lambda: _say("FAIL", f"registry: {problem}")))
     else:
         steps += [

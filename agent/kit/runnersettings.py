@@ -7,6 +7,7 @@ exist: one that excludes nothing is harmless. What is computed in code is only l
 
 from __future__ import annotations
 
+import ast
 import configparser
 import fnmatch
 import json
@@ -54,6 +55,7 @@ _ALWAYS_PASSES = re.compile(r"(?:\|\||;)\s*(?:true|:|exit 0|echo\b[^&|;]*)\s*$|^
 _CS_TEST = re.compile(r"\[\s*(?:\w*Fact|\w*Theory|Test|TestCase|\w*TestMethod)\b")
 
 Versions = dict[str, tuple[str | None, str | None]]    # path -> (before, after)
+TestPaths = list[tuple[str, str]]    # (original, current), one per destination of a split
 
 
 def changed(path: str, old: str | None, new: str | None) -> bool:
@@ -81,23 +83,89 @@ def _test_part(path: str, text: str | None) -> object:
     return text
 
 
-def deselecting(versions: Versions, test_files: Iterable[str], root: Path) -> dict[str, str]:
+def _group(path: str) -> tuple[str, str]:
+    name = _name(path)
+    tool = "pytest" if name in _PYTEST else next(
+        (tool for tool, starts in _JS_TOOLS.items() if name.startswith(starts)), path)
+    return path.rpartition("/")[0], tool
+
+
+def uncollected_moves(root: Path, moves: TestPaths, tracked: set[str], changed_configs: Versions) -> dict[str, str]:
+    """Destination -> existing settings that stop collecting a moved test.
+    Only compare paths within a project. A configuration moved with its project
+    or edited at the same time is handled by the settings comparison instead.
+    """
+    folders: dict[str, set[str]] = {}
+    for old, new in moves:
+        if old.endswith(".py"):
+            tools = {"pytest"}
+        elif re.search(r"\.[cm]?[jt]sx?$", old):
+            tools = {*_JS_TOOLS, "package.json"}
+        else:
+            continue
+        folder = old.rpartition("/")[0]
+        while True:
+            if not folder or new.startswith(folder + "/"):
+                folders.setdefault(folder, set()).update(tools)
+            if not folder:
+                break
+            folder = folder.rpartition("/")[0]
+    if not folders:
+        return {}
+    changed_groups = {_group(path) for path in changed_configs}
+    versions: Versions = {}
+    for path in sorted(tracked):
+        if path.rpartition("/")[0] not in folders:
+            continue
+        folder, tool = _group(path)
+        if tool == path and _name(path) != "package.json":
+            continue
+        if _name(tool) not in folders[folder] or (folder, tool) in changed_groups:
+            continue
+        try:
+            text = (root / path).read_text("utf-8", "replace")
+            if _name(path) == "pyproject.toml" and _test_part(path, text) is None:
+                continue
+        except (OSError, ValueError, AttributeError):
+            continue
+        versions[path] = (text, text)
+    lost = {}
+    for old, new in moves:
+        reasons = deselecting(versions, (), root, [(old, new)])
+        for config, reason in reasons.items():
+            folder, tool = _group(config)
+            prefix = folder + "/" if folder else ""
+            # Such as vitest.integration.config.ts beside vitest.config.ts, for another run.
+            beside = [path for path in tracked if path.startswith(f"{prefix}{tool}.") and ".config." in _name(path)
+                      and path.rpartition("/")[0] == folder]
+            if tool in _JS_TOOLS and any(_js_collects(root / path, tool, new[len(prefix):], explicit=True) for path in beside):
+                continue
+            lost.setdefault(new, f"moved from {old}, {config}: {reason}")
+    return lost
+
+
+def deselecting(versions: Versions, test_files: Iterable[str], root: Path,
+                moves: Iterable[tuple[str, str]] = (), old_files: dict[str, bytes] | None = None) -> dict[str, str]:
     """path -> why its change can keep tests from running, for those where it can.
-    `test_files` are those that exist in this version."""
+    `test_files` kept their path. `moves` follows existing tests to other files.
+    `old_files` holds the original contents of files changed at the same time."""
     if not versions:
         return {}
-    files = sorted(test_files)
+    files = sorted([(path, path) for path in test_files] + list(moves))
     groups: dict[tuple[str, str], Versions] = {}
     for path, sides in versions.items():
-        name = _name(path)
-        tool = "pytest" if name in _PYTEST else next(
-            (tool for tool, starts in _JS_TOOLS.items() if name.startswith(starts)), path)
-        groups.setdefault((path.rpartition("/")[0], tool), {})[path] = sides
+        groups.setdefault(_group(path), {})[path] = sides
     result = {}
     for (folder, tool), group in groups.items():
-        below = [path[len(folder) + 1 if folder else 0:] for path in files if not folder or path.startswith(folder + "/")]
+        prefix = folder + "/" if folder else ""
+        below = [(old[len(prefix):], new[len(prefix):]) for old, new in files
+                 if old.startswith(prefix) and new.startswith(prefix)
+                 and (old == new or not _has_nearer_settings(root, folder, tool, new))]
+        if not below and all(old == new for old, new in group.values()):
+            continue
+        originals = {old: old_files[prefix + old] for old, _ in below if old_files and prefix + old in old_files}
         try:
-            reason = _judge(tool, group, below, root / folder)
+            reason = _judge(tool, group, below, root / folder, originals)
         except (ValueError, AttributeError, TypeError, configparser.Error):
             continue  # not valid, or not the usual shape: listed as information
         if reason:
@@ -106,13 +174,41 @@ def deselecting(versions: Versions, test_files: Iterable[str], root: Path) -> di
     return result
 
 
-def _judge(tool: str, group: Versions, files: list[str], folder: Path) -> str | None:
+def _has_nearer_settings(root: Path, folder: str, tool: str, test: str) -> bool:
+    """Whether settings between this folder and the test collect it: another project then
+    runs it, such as a package of its own in the same repository."""
+    parent = test.rpartition("/")[0]
+    while parent and parent != folder:
+        local = test[len(parent) + 1:]
+        names = _PYTEST if tool == "pytest" else sorted(
+            path.name for path in (root / parent).glob("*.*")
+            if path.name.startswith(_JS_TOOLS.get(tool, sum(_JS_TOOLS.values(), ()))))
+        for name in names:
+            try:
+                if tool == "pytest":
+                    text = (root / parent / name).read_text("utf-8", "replace")
+                    section = {"tox.ini": "[pytest]", "setup.cfg": "[tool:pytest]"}.get(name, "")
+                    if section in text and _test_part(name, text) is not None:
+                        return local in _pytest_files(_pytest_options(name, text), [local])
+                elif _js_collects(root / parent / name, _group(name)[1], local):
+                    return True
+            except (OSError, ValueError, AttributeError, TypeError, configparser.Error):
+                continue
+        parent = parent.rpartition("/")[0]
+    return False
+
+
+def _lost(files: TestPaths, before: set[str], after: set[str]) -> list[str]:
+    return sorted({new for old, new in files if old in before and new not in after})
+
+
+def _judge(tool: str, group: Versions, files: TestPaths, folder: Path, originals: dict[str, bytes]) -> str | None:
     if tool == "pytest":
         # In their order of precedence: the later one gives way.
         order = sorted(group, key=lambda path: -_PYTEST.index(_name(path)))
         before, after = ({key: value for path in order for key, value in _pytest_options(path, group[path][side]).items()}
                          for side in (0, 1))
-        return _judge_pytest(before, after, files)
+        return _judge_pytest(before, after, files, folder, originals)
     if tool in _JS_TOOLS:
         before, after = ([option for path in group for option in _js_options(tool, group[path][side] or "")]
                          for side in (0, 1))
@@ -153,19 +249,67 @@ def _pytest_options(path: str, text: str | None) -> dict[str, list[str]]:
             if key in ("addopts", "testpaths", "norecursedirs", "python_files", "python_classes", "python_functions")}
 
 
-def _judge_pytest(before: dict[str, list[str]], after: dict[str, list[str]], files: list[str]) -> str | None:
+def _judge_pytest(before: dict[str, list[str]], after: dict[str, list[str]], files: TestPaths, folder: Path,
+                  originals: dict[str, bytes]) -> str | None:
     new_flags = [flag for flag in _pytest_flags(after) if flag not in _pytest_flags(before)]
     if new_flags:
         return f"addopts has {' '.join(new_flags[0]).strip()}"
-    lost = sorted(_pytest_files(before, files) - _pytest_files(after, files))
+    collected = _pytest_files(before, (old for old, _ in files))
+    lost = _lost(files, collected, _pytest_files(after, (new for _, new in files)))
     if lost:
         return f"{_some(lost)} no longer collected"
-    for key, default in (("python_classes", ["Test"]), ("python_functions", ["test"])):
-        gone = [value for value in before.get(key, default) if value.rstrip("*_") not in
-                [item.rstrip("*_") for item in after.get(key, default)]]
-        if gone:
-            return f"{key} no longer has {gone[0]}"
+    classes, functions = "python_classes", "python_functions"
+    defaults = {classes: ["Test"], functions: ["test"]}
+    previous, current = ({key: side.get(key, default) for key, default in defaults.items()} for side in (before, after))
+    if previous == current:
+        return None
+    for old, new in files:
+        if old not in collected:
+            continue
+        try:
+            names = _pytest_names((folder / new).read_bytes())
+            if old in originals:  # A newly added test has never run.
+                names &= _pytest_names(originals[old])
+        except (OSError, SyntaxError, ValueError, RecursionError):
+            # Without readable declarations, report only a wholesale change of prefix.
+            for key, patterns in previous.items():
+                for pattern in patterns:
+                    if not any(other.startswith(pattern) or pattern.startswith(other) for other in current[key]):
+                        return f"{key} no longer has {pattern}"
+            continue
+        for name in sorted(names):
+            parts = [(classes, parent) for parent in name[:-1]] + [(functions, name[-1])]
+            if all(_pytest_match(part, previous[key]) for key, part in parts):
+                for key, part in parts:
+                    if not _pytest_match(part, current[key]):
+                        return f"{key} no longer matches {new}::{'::'.join(name)}"
     return None
+
+
+def _pytest_match(name: str, patterns: list[str]) -> bool:
+    # A bare name is a prefix. An underscore is literal even before a wildcard.
+    return any(name.startswith(pattern) or any(c in pattern for c in "*?[") and fnmatch.fnmatch(name, pattern)
+               for pattern in patterns)
+
+
+def _pytest_names(data: bytes) -> set[tuple[str, ...]]:
+    """Function and method names, without importing or running the tests."""
+    def symbol(node: ast.expr) -> str:
+        if isinstance(node, ast.Call):
+            node = node.func
+        return node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else ""
+
+    def names(nodes: list[ast.stmt], parents: tuple[str, ...]) -> Iterable[tuple[str, ...]]:
+        for node in nodes:
+            if isinstance(node, ast.ClassDef):
+                # unittest discovers its own methods independently of these options.
+                if not any(symbol(base) in ("TestCase", "IsolatedAsyncioTestCase") for base in node.bases):
+                    yield from names(node.body, (*parents, node.name))
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not any(
+                    symbol(d) in ("fixture", "yield_fixture") for d in node.decorator_list):
+                yield (*parents, node.name)
+
+    return set(names(ast.parse(data).body, ()))
 
 
 def _pytest_flags(options: dict[str, list[str]]) -> list[tuple[str, str]]:
@@ -180,7 +324,7 @@ def _pytest_flags(options: dict[str, list[str]]) -> list[tuple[str, str]]:
     return found
 
 
-def _pytest_files(options: dict[str, list[str]], files: list[str]) -> set[str]:
+def _pytest_files(options: dict[str, list[str]], files: Iterable[str]) -> set[str]:
     names = options.get("python_files", ["test_*.py", "*_test.py"])
     places = [place.removeprefix("./").rstrip("/") for place in options.get("testpaths", [])]
     skipped = options.get("norecursedirs", [])
@@ -252,34 +396,40 @@ def _value_end(code: str, pairs: dict[int, int], at: int) -> int:
     return at
 
 
-def _judge_js(tool: str, before: list[tuple[str, str]], after: list[tuple[str, str]], files: list[str],
+def _judge_js(tool: str, before: list[tuple[str, str]], after: list[tuple[str, str]], files: TestPaths,
               folder: Path) -> str | None:
-    if before == after:
+    moved = any(old != new for old, new in files)
+    if before == after and not moved:
         return None
-    files = [path for path in files if re.search(r"\.[cm]?[jt]sx?$", path) and _is_run_by(tool, folder / path)]
+    files = [(old, new) for old, new in files if re.search(r"\.[cm]?[jt]sx?$", new) and _is_run_by(tool, folder / new)]
+    # Moved from one project or settings file to another, whose include list has it.
+    elsewhere = {(old, new) for old, new in files if old != new and any(
+        _js_included(key, [value], [old, new]) == {new} for key, value in after if key in _JS_INCLUDE and _patterns(value))}
     for key, value in after:
-        if (key, value) in before:
+        if (key, value) in before and not (moved and key in _JS_EXCLUDE):
             continue
         if key in _JS_FILTERS and value not in ("false", "undefined", "null"):
             return f"{key}: {_short(value)}"
         if key in _JS_EXCLUDE:
             known = {pattern for name, text in before if name == key for pattern in _patterns(text)}
             for pattern in _patterns(value):
-                hit = [path for path in files if pattern not in known and _js_match(key, pattern, path)]
+                hit = [new for old, new in files if _js_match(key, pattern, new) and (old, new) not in elsewhere
+                       and not any(_js_match(key, previous, old) for previous in known)]
                 if hit:
                     return f"{key} has {pattern!r}, which leaves out {_some(hit)}"
     for keys in (_JS_INCLUDE, _JS_FOLDERS):
         for key in keys:
             old, new = ([text for name, text in side if name == key] for side in (before, after))
-            if old == new:
+            if old == new and not moved:
                 continue
             if not new or not any(_patterns(value) for value in new):
                 continue  # the default, or computed
             if not old and (any(name in ("projects", "workspace") for name, _ in before) or "root" in dict(after)):
                 continue  # one more project, and the others run the rest; or patterns for another folder
-            lost = _js_included(key, old, files) - _js_included(key, new, files)
+            lost = _lost(files, _js_included(key, old, [path for path, _ in files]),
+                         _js_included(key, new, [path for _, path in files]))
             if lost:
-                return f"{key}: {_some(sorted(lost))} no longer matched"
+                return f"{key}: {_some(lost)} no longer matched"
     return None
 
 
@@ -295,11 +445,34 @@ def _is_run_by(tool: str, path: Path) -> bool:
         r"^[ \t]*(?:it|test|describe|suite|specify)\b[ \t]*[.(<`]", text, re.MULTILINE) is not None
 
 
+def _js_collects(config: Path, tool: str, path: str, explicit: bool = False) -> bool:
+    """Whether this file alone selects the test. `explicit`: by a pattern, not by default."""
+    try:
+        options = _js_options(tool, config.read_text("utf-8", "replace"))
+    except OSError:
+        return False
+    included = [bool(_js_included(key, [value], [path])) for key, value in options
+                if key in (*_JS_INCLUDE, *_JS_FOLDERS) and _patterns(value)]
+    return all(included) and (bool(included) or not explicit) and not any(
+        _js_match(key, pattern, path) for key, value in options if key in _JS_EXCLUDE for pattern in _patterns(value))
+
+
 def _js_included(key: str, values: list[str], files: list[str]) -> set[str]:
-    patterns = [pattern for value in values for pattern in _patterns(value)]
-    if not patterns:  # the default; or computed, and then nothing is claimed
-        return set() if values else set(files)
-    return {path for path in files if any(_js_match(key, pattern, path) for pattern in patterns)}
+    if not values:
+        return set(files)
+    included = set()
+    for value in values:
+        # Vitest subtracts negated globs within each project's include list.
+        # !(...) is an extglob, not a list exclusion.
+        patterns, excluded = [], []
+        for pattern in _patterns(value):
+            if key == "include" and pattern.startswith("!") and not pattern.startswith("!("):
+                excluded.append(pattern[1:])
+            else:
+                patterns.append(pattern)
+        included.update(path for path in files if any(_js_match(key, pattern, path) for pattern in patterns)
+                        and not any(_js_match(key, pattern, path) for pattern in excluded))
+    return included
 
 
 def _patterns(value: str) -> list[str]:
@@ -356,7 +529,7 @@ def _script_flags(script: str) -> list[str]:
     return [match[0].strip() for match in _JS_FLAGS.finditer(script)]
 
 
-def _judge_package(before: dict, after: dict, files: list[str], folder: Path) -> str | None:
+def _judge_package(before: dict, after: dict, files: TestPaths, folder: Path) -> str | None:
     old_scripts, new_scripts = before.get("scripts", {}), after.get("scripts", {})
     for name, old in old_scripts.items():
         new = new_scripts.get(name, "")
@@ -368,8 +541,8 @@ def _judge_package(before: dict, after: dict, files: list[str], folder: Path) ->
         if new and _ALWAYS_PASSES.search(new) and not _ALWAYS_PASSES.search(old):
             return f"script {name!r} passes whatever happens"
     for tool in ("jest", "mocha", "vitest"):
-        sides = (_js_options(tool, json.dumps({"test": data[tool]} if tool in data else {})) for data in (before, after))
-        reason = _judge_js(tool, *sides, files, folder)
+        old, new = (_js_options(tool, json.dumps({"test": data[tool]} if tool in data else {})) for data in (before, after))
+        reason = _judge_js(tool, old, new, files, folder)
         if reason:
             return f"{tool}: {reason}"
     return None

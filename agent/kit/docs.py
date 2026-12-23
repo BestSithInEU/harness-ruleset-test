@@ -10,7 +10,7 @@ import json
 import os
 import posixpath
 import re
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote
 
@@ -94,28 +94,34 @@ def problems(root: Path, texts: dict[str, str]) -> list[str]:
     """What the documents name and the repository no longer has. A path counts only if git
     knew it: `docs/fix-typo` may be a branch and `api/v1` a route. A bare name counts only if no
     file anywhere is called that: `setup.py` may have moved."""
-    scripts = _package_scripts(root)
-    names = {name.rsplit("/", 1)[-1] for name in fingerprint._list_files(root)}
+    files = fingerprint._list_files(root)
+    scripts = _package_scripts(root, files)
+    # The index still lists files deleted in the working tree until the deletion is staged.
+    omitted = set(fingerprint.sparse_files(root))
+    names = {name.rsplit("/", 1)[-1] for name in files if name in omitted or os.path.lexists(root / name)}
     found: list[tuple[str, int, str]] = []
     unsure: list[tuple[str, int, str, list[str]]] = []
     for name, text in texts.items():
         folder = PurePosixPath(name).parent
         for line, kind, what in mentions(text):
             if kind == "script":
-                if scripts and what not in scripts:
+                if scripts is not None and what not in scripts:
                     found.append((name, line, f"no package.json has a script {what}"))
                 continue
             if kind == "name" and what in names:
                 continue
+            far = _inside(PurePosixPath(what.lstrip("/")))
             if what.startswith("/"):
                 # GitHub takes it from the root of the repository, but in a template from its own.
                 if name.startswith(".github/") or not what.strip("/"):
                     continue
                 kind = "link" if "." in what.rsplit("/", 1)[-1] else "path"  # else maybe a route of the app
-                folder = PurePosixPath()
-            near, far = _inside(folder / what.lstrip("/")), _inside(PurePosixPath(what.lstrip("/")))
-            places = [near] if kind == "link" else list(dict.fromkeys(path for path in (near, far) if path))
-            if places == [None] or not places or any((root / path).exists() for path in places):
+                near = far
+            else:
+                near = _inside(folder / what)
+            candidates = (near,) if kind == "link" else (near, far)
+            places = list(dict.fromkeys(path for path in candidates if path))
+            if not places or any((root / path).exists() for path in places):
                 continue
             if kind == "link":
                 found.append((name, line, f"the link leads nowhere: {what}"))
@@ -133,16 +139,20 @@ def _inside(path: PurePosixPath) -> str | None:
     return None if clean.startswith(("..", "/")) else clean
 
 
-def _package_scripts(root: Path) -> set[str]:
-    """Of the whole repository: a document may tell to `cd` into a package first."""
+def _package_scripts(root: Path, files: list[str]) -> set[str] | None:
+    """Scripts across all packages, or None if no manifest could be read."""
     found: set[str] = set()
-    for name in fingerprint._list_files(root):
+    known = False
+    for name in files:
         if name.rsplit("/", 1)[-1] == "package.json":
             try:
-                found.update(json.loads((root / name).read_text(encoding="utf-8")).get("scripts", {}))
-            except (OSError, ValueError, AttributeError, TypeError):
+                scripts = json.loads((root / name).read_text(encoding="utf-8")).get("scripts", {})
+            except (OSError, ValueError, AttributeError):
                 continue
-    return found
+            if isinstance(scripts, dict):
+                known = True
+                found.update(scripts)
+    return found if known else None
 
 
 def _gone(root: Path, paths: set[str]) -> set[str]:
@@ -292,6 +302,25 @@ def mark_checked(root: Path, names: list[str]) -> None:
     (root / CHECKED).write_text("".join(f"{day} {name}\n" for name, day in sorted(dates.items())), encoding="utf-8")
 
 
+def _review_window(day: date, limit: int) -> tuple[int, int]:
+    """Inclusive local calendar days. A UTC review stamp can be one day ahead."""
+    return day.toordinal() - 1, day.toordinal() + limit
+
+
+def next_deadline(root: Path, settings: registry.Settings, today: date) -> date | None:
+    """Last day before a required document's age or future-date verdict can change."""
+    dates = read_dates(root)
+    deadlines = []
+    for name in settings.required_docs:
+        try:
+            day = date.fromisoformat(dates[name][:10])
+        except (KeyError, ValueError):
+            continue  # missing or malformed dates do not become valid with time
+        first, last = _review_window(day, settings.docs_max_age_days)
+        deadlines.extend(d for d in (first - 1, last) if today.toordinal() <= d < date.max.toordinal())
+    return date.fromordinal(min(deadlines)) if deadlines else None
+
+
 def duties(root: Path, today: date) -> list[str]:
     """What is missing, unfinished or due."""
     settings = registry.load(root).settings
@@ -315,16 +344,16 @@ def duties(root: Path, today: date) -> list[str]:
         if limit and any(file != CHECKED and not matches_any(file, list(_DEPENDENCIES)) for file in changed):
             try:
                 day = date.fromisoformat(dates[name][:10])
-                due = day + timedelta(days=limit) < today
+                first, last = _review_window(day, limit)
             except KeyError:
                 found.append(f"{name}: never compared with the code; read it, then `cli.py docs --checked {name}`")
             except ValueError:
                 found.append(f"{CHECKED}: no usable date for {name}")
             else:
-                if due:
+                if today.toordinal() > last:
                     found.append(f"{name}: last compared with the code on {day}; read it again, "
                                  f"then `cli.py docs --checked {name}`")
-                elif day > today + timedelta(days=1):
+                elif today.toordinal() < first:
                     found.append(f"{CHECKED}: the date for {name} is in the future")
     for rule in settings.docs_follow:
         glob, name = (part.strip() for part in rule.split(" -> "))
@@ -337,6 +366,8 @@ def duties(root: Path, today: date) -> list[str]:
 
 def write(root: Path) -> None:
     """Create what is missing and bring the map in step. Leaves text of people alone."""
+    # Either a document or a folder named by a map row may be omitted from this checkout.
+    fingerprint.require_materialized(root, "docs --write")
     settings = registry.load(root).settings
     for name in settings.required_docs:
         path = root / name
@@ -402,10 +433,11 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--checked", nargs="+", metavar="FILE", help="record that you compared FILE with the code")
     args = parser.parse_args(argv)
     root = repo_root()
-    if args.checked:
-        mark_checked(root, [_relative(root, name) for name in args.checked])
+    checked = [_relative(root, name) for name in args.checked or []]
     if args.write:
         write(root)
+    if checked:
+        mark_checked(root, checked)
     submodules = _submodules(root)
     names = [name for name in fingerprint._list_files(root)
              if matches_any(name, list(DOCS)) and not name.startswith("agent/") and (root / name).is_file()

@@ -163,6 +163,21 @@ class TreeHashTests(unittest.TestCase):
         write(self.root, "ignored/target", "2")
         self.assertEqual(len({self.before, broken, first, fingerprint.tree_hash(self.root)}), 4)
 
+    @unittest.skipUnless(os.name == "posix", "POSIX execute bits")
+    def test_execute_bits_of_files_and_link_targets(self):
+        target = write(self.root, "ignored/target", "1")
+        (self.root / "link").symlink_to(target)
+        for path in (self.root / "src/a.txt", target):
+            path.chmod(0o644)
+            before = fingerprint.tree_hash(self.root)
+            path.chmod(0o600)
+            self.assertEqual(fingerprint.tree_hash(self.root), before)
+            path.chmod(0o700)
+            executable = fingerprint.tree_hash(self.root)
+            self.assertNotEqual(executable, before)
+            path.chmod(0o755)  # the same for git, after a checkout with another umask
+            self.assertEqual(fingerprint.tree_hash(self.root), executable)
+
     @unittest.skipIf(os.name == "nt", "symbolic links need a privilege on Windows")
     def test_link_to_a_folder(self):
         outside = self.root.parent / "outside"
@@ -190,7 +205,8 @@ class TreeHashTests(unittest.TestCase):
         write(self.root, "ignored/build", "2")
         write(self.root, ".git/description", "2")
         self.assertFalse(self.changed())
-        self.assertEqual(fingerprint.changed_files(self.root, "HEAD"), ["git", "self", "state", "up"])
+        self.assertEqual(fingerprint.changed_files(self.root, "HEAD"),
+                         ["git", "git/", "self", "self/", "state", "state/", "up", "up/"])
 
     @unittest.skipIf(os.name == "nt", "symbolic links need a privilege on Windows")
     def test_link_to_a_huge_folder_is_named_not_hashed(self):
@@ -216,7 +232,7 @@ class TreeHashTests(unittest.TestCase):
                     self.before = fingerprint.tree_hash(self.root)
                     write(outside, "f0", "other text")
                     self.assertFalse(self.changed())
-                    self.assertEqual(fingerprint.changed_files(self.root, "HEAD"), ["ext"])
+                    self.assertEqual(fingerprint.changed_files(self.root, "HEAD"), ["ext", "ext/"])
 
     @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "needs a file we may not read")
     def test_link_to_a_folder_with_an_unreadable_file(self):
@@ -673,7 +689,7 @@ class ChangedFilesTests(unittest.TestCase):
         self.assertEqual(fingerprint.changed_files(root, "main"), [])
         write(root, "shared/deep/s", "2")
         self.assertEqual(fingerprint.changed_files(root, "main"),
-                         ["links/chain", "links/file", "links/folder", "shared/deep/s"])
+                         ["links/chain", "links/file", "links/folder", "links/folder/", "shared/deep/s"])
         git(root, "checkout", "-q", ".")
         (root / "links/file").unlink()
         (root / "links/file").symlink_to("../src/a.txt")
@@ -688,8 +704,10 @@ class ChangedFilesTests(unittest.TestCase):
         (root / "dangling").symlink_to("nowhere")
         git(root, "add", "-A")
         git(root, "commit", "-q", "-m", "links")
-        self.assertEqual(fingerprint.changed_files(root, "main"), ["file", "folder"])
+        self.assertEqual(fingerprint.changed_files(root, "main"), ["file", "folder", "folder/"])
         self.assertFalse(fingerprint.has_uncommitted_changes(root))
+        (root / "folder").unlink()
+        self.assertIn("folder/", fingerprint.changed_files(root, "main"))
 
     @unittest.skipIf(os.name == "nt", "symbolic links need a privilege on Windows")
     def test_link_loops(self):

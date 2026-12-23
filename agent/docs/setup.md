@@ -70,7 +70,8 @@ works if `python` is 3.11 or newer.
    already, copy the `check-full` job into it or into another workflow, with its
    `permissions`.
 
-   `.github/workflows/harness-guard.yml` needs no setup. It fails when a pull request changes
+   `.github/workflows/harness-guard.yml` needs no change; a public repository has to allow it
+   once (step 8). It fails when a pull request changes
    protected files and nobody in `approvers` approved exactly that commit. It always runs in
    the version of the default branch, so it starts with the pull request after this one. The
    runner needs `python3` 3.11 or newer, which `ubuntu-latest` has. With a merge queue, add
@@ -112,8 +113,11 @@ works if `python` is 3.11 or newer.
    refuses them and `harness-guard` asks for an approval. In a TypeScript monorepo this
    also covers the `tsconfig.json` of a new package. The preset says how to allow that.
 
-7. **Create a separate GitHub identity for the agent.** Use a machine user or a
-   GitHub App with write access to this repository only. It must not be an
+7. **Create a separate GitHub identity for the agent.** Use a GitHub App that you own, which is
+   free and needs no second account, or a machine user, with write access to this repository
+   only. For an App: Settings, Developer settings, GitHub Apps, New GitHub App. Untick the
+   webhook. Give "Contents" and "Pull requests" read and write, and nothing else. Then generate a
+   private key and install the App on this repository only. The agent must not be an
    administrator, a code owner, one of the `approvers` or a bypass actor. Pull requests
    authored by it can then be approved by any human code owner, and nobody approves their
    own work. Do not give it permission to write commit statuses or checks if you can leave
@@ -122,9 +126,12 @@ works if `python` is 3.11 or newer.
    **Do not let it change workflows.** A GitHub App or fine-grained token without the
    "Workflows" permission, or a classic token without the `workflow` scope, cannot push a
    changed file under `.github/workflows/`. An SSH key has no such limit. Without this, an
-   agent can push a workflow that reports a passing `harness-guard` or `check-full` itself.
-   And do not leave a login of someone in `approvers` on the machine where the agent works:
-   it could approve for them.
+   agent can push a workflow that deletes the failed run of `harness-guard` and reports a passing
+   one itself. For the same reason, do not give it "Actions: write".
+
+   **Do not leave a login of someone in `approvers` where the agent works**, such as `gh` or a
+   browser: it could approve for them. `gh auth status` shows who is signed in. Without a
+   second machine, run the agent in a container or as another user of the system.
 
 8. **Check, merge, then apply the ruleset.** First run doctor and both tiers:
 
@@ -137,11 +144,29 @@ works if `python` is 3.11 or newer.
 
    An existing codebase will probably fail some checks. Fix what is quick. Set
    `blocking = false` on the rest and tighten them one at a time. Then open the pull
-   request and merge it. **Until the next command nothing is enforced:** a failed check is
-   only a red mark.
+   request and merge it. Until the ruleset is active, a failed check is only a red mark.
 
-   With both workflows on the default branch, review `.github/ruleset.json`. An
-   administrator then runs this, with your own owner and repository name:
+   **Public repository?** GitHub's [default event policy](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target#default-policy-for-pull_request_target)
+   blocks `pull_request_target` there. Check the Actions policies that apply to
+   `.github/workflows/harness-guard.yml`, including organization and enterprise restrictions.
+   If the default applies, an administrator can [register the policy](https://docs.github.com/en/rest/actions/policies#create-a-repository-actions-policy)
+   for that file only. Committing the JSON alone has no effect.
+
+   ```
+   gh api --method POST -H "X-GitHub-Api-Version: 2026-03-10" repos/OWNER/REPO/actions/policies --input .github/actions-policy.json
+   ```
+
+   The policy allows only `pull_request_target` and `merge_group` for that file. Keep the
+   checkout on the trusted default branch. Never run code from the pull request in this job.
+
+   **Before requiring the checks**, open a test pull request after both workflows are on
+   the default branch, or close and reopen an existing test pull request. Confirm that
+   `check-full` and `harness-guard` both report on the new revision. In the guard run, confirm
+   the approval step actually ran. Resolve any startup failure, skipped job or missing
+   check before proceeding. A required check that never starts can block every merge.
+
+   Review `.github/ruleset.json`. An administrator then runs the following command with your
+   own owner and repository name.
 
    ```
    gh api --method POST repos/OWNER/REPO/rulesets --input .github/ruleset.json
@@ -162,7 +187,9 @@ works if `python` is 3.11 or newer.
    GitHub answers "Upgrade to GitHub Pro or make this repository public" (HTTP 403). The
    CI jobs still run there and show their result, but nothing stops a merge.
 
-   `doctor --github` then asks GitHub, through `gh`, whether the branch is protected.
+   `doctor --github` then asks GitHub through `gh` about branch protection, the source of
+   both checks and the latest guard run. Missing permissions or a missing run can leave
+   the result inconclusive. Inspect the run on the test pull request as well.
 
 9. **Trust the Codex hooks** (skip if you do not use Codex). Open Codex in the
    repository, trust the project, then run `/hooks` and trust each hook. Until
@@ -268,8 +295,9 @@ each and open the pull requests. Use the same version everywhere.
 
 In this order:
 
-1. Run the upgrade as above, then `init`: it adds `.github/workflows/harness-guard.yml` and
-   `.github/ruleset-solo.json`.
+1. Run the upgrade as above, then `init` to add `harness-guard.yml`, `harness-review.yml` and
+   `harness-rerun.yml` in `.github/workflows/`,
+   `.github/actions-policy.json` and `.github/ruleset-solo.json`.
 2. **Merge the hook files** if they are listed. New in `.claude/settings.json` and
    `.codex/hooks.json` are entries under `PreToolUse` for shell and MCP tools,
    `PostToolUse`, and for Claude `PostToolUseFailure`. Old hook files keep working, but
@@ -299,7 +327,9 @@ In this order:
    `assertions-removed`, `test-emptied`, `test-replaced`, a `config-changed` that fails, and
    `skip-added` for a new condition on an old test. See
    [approving](#approving-a-removed-or-skipped-test).
-7. After the merge, bring the ruleset up to date: it now requires `harness-guard` too. Find
+7. After the merge, check the Actions policy and try both workflows on a test pull request
+   as described in step 8. Then
+   bring the ruleset up to date: it now requires `harness-guard` too. Find
    its number, then replace it with the file for a team or the one for working alone:
 
    ```
@@ -328,8 +358,9 @@ cd .claude/worktrees/feat+login
 claude        # or codex
 ```
 
-`new` starts at `base_ref`, copies the gitignored files that `.worktreeinclude` names (such
-as `.env`), and runs `worktree_setup` from `[settings]` in `agent/checks.toml`, for example
+`new` starts at `base_ref` and copies files named by `.worktreeinclude` (such as `.env`) only
+if Git ignores them in both checkouts and the destination is absent and untracked.
+It then runs `worktree_setup` from `[settings]` in `agent/checks.toml`, for example
 `worktree_setup = "npm ci"`. If the branch exists here already, `new` continues it as it is,
 and says so if the branch on the server has commits that it lacks. These work as well:
 
@@ -344,7 +375,9 @@ were changed in more than one of them, before they turn into merge conflicts.
 the worktree: uncommitted changes, commits on no branch, another worktree inside, drafts in
 `.agent-state/`, or a file that differs from the one in the main folder or is missing there.
 That last test covers the ignored files named `.env` or `.env.*`, and those that
-`.worktreeinclude` names. Other files that git ignores, such as build output, go with the
+either checkout names in `.worktreeinclude`. A symlink must have an identical link target
+in the main folder, or lead to the file there. A virtual environment in a folder called `.env` does
+not count. Other files that git ignores, such as build output, go with the
 folder, and so does a `.env` inside a folder that is ignored as a whole. Git itself refuses to
 remove a worktree with initialised submodules; use `git worktree remove --force` after a look.
 
@@ -446,11 +479,11 @@ git for-each-ref --format='delete %(refname)' refs/agent-harness/base | git upda
 request changes one of them:
 
 1. Someone in `approvers` who is not its author reviews and approves it.
-2. **That person opens the run of `harness-guard` and presses "Re-run failed jobs".** An
-   approval does not start it again. If `check-full` failed for the same reason (its last
-   step says so), do the same there. That runs all checks once more.
+2. **Wait half a minute.** `harness-rerun.yml` runs `harness-guard` again. If it does not, open
+   the run of `harness-guard` and press "Re-run failed jobs". If `check-full` failed for the
+   same reason (its last step says so), that starts again too, and runs all checks once more.
 
-The approval is for that commit only. A later push needs a new one, and a new re-run. If an
+The approval is for that commit only. A later push needs a new one. If it is dismissed, the check turns red. If an
 approver asked for changes, that counts until they approve or it is dismissed.
 
 If the default branch has no `approvers` yet, nobody can approve. With `ruleset-solo.json` an
@@ -489,16 +522,21 @@ Two settings in `agent/checks.toml` teach `tamper` your own forms.
 
 ## Do the tests need the change?
 
-`cli.py prove` makes a temporary copy, runs the changed tests there, puts everything but the
-tests back to the base branch, and runs them again. They have to pass, then fail.
+`cli.py prove` makes two independent temporary checkouts. One contains the current change,
+including uncommitted files. The other contains the same tests on the base code. The
+current `worktree_setup` and `test_command` run in each checkout. Allow time and disk space
+for both installations. The tests have to pass with the change and fail without it.
 
-- **proved:** at least one changed test fails without the change.
-- **weak proof:** a test could not even be loaded or compiled without the change. A missing
-  name is enough for that.
-- **NOT PROVED** (exit 1): the tests pass without it. That is also normal for a refactoring
+- **proved** means the runner reported a test failure without the change. If the command
+  runs the entire suite, check that a changed test was among the failures.
+- **weak proof** means a test failed to load or compile, lacked a name or file, or timed out
+  without the change. This exits 0 and appears under "Not verified" in the evidence, as
+  does **nothing to prove** when there is no suitable change to compare.
+- **NOT PROVED** (exit 1) means the tests pass without it. That is also normal for a refactoring
   or a new test of old code.
-- **Could not be judged** (exit 3): for example because the copy has no dependencies. Set
-  `worktree_setup` then.
+- **Could not be judged** (exit 3) covers empty collection, failed setup, tests failing
+  with the change, or an unrecognized failure. A custom runner can report a genuine test
+  failure by printing a summary line such as `1 failed` and exiting 1.
 
 It says that at least one changed test exercises the change, not that the change or the test
 is right. For that, write tests of your own (step 13). Tests inside source files, as in
@@ -518,12 +556,16 @@ Rust's `src/`, are not judged. The presets have it as a check that is switched o
   - `pyproject.toml`, `package.json` and other files that agents may edit are not covered.
     Code-owner review of them (step 6) is not optional.
   - Someone who can push workflow files can add or change one so that it reports the same check
-    name, also on another branch. Steps 7 and 8 guard this from two
-    sides: a token that cannot push workflows, and the code owner's review.
-  - An approval that is withdrawn on the same commit does not turn the check red until it runs
-    again. The ruleset's own review rule notices.
-- **An approval needs a re-run by hand**, for each new commit. This also holds for harmless
-  changes, such as a bot that updates an action in a workflow. A pull request on top of another
+    name, also on another branch. That alone does not help: GitHub refuses the merge while one of
+    the two has failed. But such a workflow can also ask for `actions: write` and delete the
+    failed run, and then the check counts as passed. Steps 7 and 8 guard this from two sides: a
+    token that cannot push workflows, and the code owner's review.
+  - **The agent can approve pull requests of a code owner.** GitHub counted the App's review of
+    a pull request that the only code owner had opened. Changes to the rules stay blocked,
+    since `harness-guard` accepts `approvers` only. Its own pull requests it cannot approve.
+- **Each new commit needs a new approval**, also for harmless changes, such as a bot that
+  updates an action in a workflow. `harness-rerun.yml` starts the check again after a review; it
+  takes about half a minute. A pull request on top of another
   one is red while that one changes rules without an approval.
 
 **Hooks, on the agent's machine**
@@ -581,7 +623,7 @@ Rust's `src/`, are not judged. The presets have it as a check that is switched o
 **Checks and evidence**
 
 - **No enabled checks is not a pass.** `check` then fails as `unverified`; the stop
-  hook allows, with a message. If checks exist but path filters skipped them all, the
+  hook allows, with a message, and the agent cannot push until a pass is recorded. If checks exist but path filters skipped them all, the
   result is a pass labelled "no checks applied to the changed files".
 - **A command can still hide a failure.** A string in `run` with a pipe or several lines
   stops at the first failure and fails. Not noticed: `a; b` on one line without a pipe,
@@ -605,8 +647,11 @@ Rust's `src/`, are not judged. The presets have it as a check that is switched o
   it under "Not verified".
 - **Some files are listed even if you did not change them.** Files that git was told to
   hide (`skip-worktree`, `assume-unchanged`) are named under "Not verified". In a sparse
-  checkout, tests that are not on disk are named there too: nobody can tell them from
-  deleted ones.
+  checkout, tests that are not on disk are named there too. Run `init`, `docs --write` and
+  `upgrade` in a full checkout so they can distinguish omitted files from deleted files.
+- **Evidence can expire without an edit.** A dated allowance is valid through the stated
+  day. Rerun the checks after that day or when a required document becomes due. Stop and
+  the pre-push hook use the same deadlines as `evidence`.
 - **Large folders behind a link are compared by date.** Beyond 10,000 files or 500 MB, or
   with a file that cannot be read, the harness compares names, sizes and times, not
   contents. Such links are named under "Not verified". Beyond 100,000 files, or if a folder
@@ -639,8 +684,9 @@ Rust's `src/`, are not judged. The presets have it as a check that is switched o
   or its name contains `skip` or `xfail`. A test that calls an unchanged helper in
   another file counts as asserting only if the helper's name says so (`check_...`,
   `assert_...`). Python and JavaScript are read only in test files: those in `test_globs`
-  and those with the usual names and folders. A test moved to a place that your build
-  does not compile is not noticed, except for a removed Rust `mod` line.
+  and those with the usual names and folders. A test moved to where the runner's
+  settings do not look fails, if those can be read. One moved to a place that your build does not
+  compile is not noticed, except for a removed Rust `mod` line.
 - **It fails on some changes that are right**, such as a new `skipif` on an old test, two
   tests that become one, or a deleted helper in a test folder. A person then [allows](#approving-a-removed-or-skipped-test) them.
 - **Rust doc tests are only counted.** Turning an example into ` ```ignore ` or ` ```text `
@@ -694,14 +740,10 @@ the rest in your own setup before relying on it.
 - The sandbox settings were tried in Claude Code 2.1.357 on Linux with a mock model, not on
   macOS or WSL2.
 - The pre-push hook with a real husky, lefthook or Git LFS.
-- **The rulesets and `harness-guard.yml` have never been active on GitHub**, nor has the
-  approval step in `ci.yml` run there. The test repository was private on a Free plan, where
-  GitHub refuses rulesets. The program was tested against a stand-in, and its list of files
-  compared with GitHub's for three public pull requests, two from forks. Not tried: the
-  approval and re-run by hand, the merge queue, the bypass for administrators, that
-  CODEOWNERS review is required, and two workflows that report the same name.
-- `doctor --github` was run with canned answers. The bypass and CODEOWNERS questions were
-  never sent to GitHub.
+- On GitHub, `ruleset.json`, `harness-guard.yml` and the policy were tried in a public
+  repository, with a GitHub App as the agent; [build notes](build-notes.md) say how. Not tried:
+  a team with several code owners, pull requests from forks, the merge queue, and the approval
+  step in `ci.yml`.
 - The dev container was built with the command line tool, not opened in an editor, and
   nobody signed in to Claude in it.
 - The tasks in `mise.toml` were not run. CI did install its tools from it.
@@ -710,8 +752,9 @@ the rest in your own setup before relying on it.
 - After that, some commands changed. The Rust ones now have `--all-features`, and no run of
   them in that form is recorded. The new TypeScript `types` and .NET `build` commands
   were run; the setup notes for ESLint, Vitest and Pyright were not.
-- For .NET, restore, build, format and pack were run. `dotnet test` was run only on a
-  project without tests, and `dotnet stryker` was not run.
-- `prove` was run with cargo, pytest and Vitest on tiny projects; not with .NET.
+- For .NET, restore, build, format, pack and `dotnet test` with xUnit were run, but `dotnet stryker`
+  was not.
+- `prove` was run with cargo, pytest and Vitest on tiny projects. For .NET, only its reading of
+  real `dotnet test` output was tried; for cargo nextest, output written from memory.
 - `metrics` was run only on a tiny test repository. Its default agent logins are guesses;
   pass your own with `--agent-login`.

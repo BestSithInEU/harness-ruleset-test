@@ -12,6 +12,7 @@ from unittest import mock
 KIT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(KIT))
 
+import initcmd  # noqa: E402
 import tamper  # noqa: E402
 import upgrade  # noqa: E402
 import util  # noqa: E402
@@ -69,6 +70,12 @@ class UpgradeTests(unittest.TestCase):
         path = self.root / name
         return path.read_text(encoding="utf-8") if path.exists() else None
 
+    def manifest(self, root):
+        result = upgrade.read_manifest(root)
+        if result is None:
+            self.fail(f"missing release manifest in {root}")
+        return result
+
     def test_replaces_its_own_files_and_keeps_the_others(self):
         self.assertEqual(self.run_main(), 1)  # something is left to merge
         expected = {
@@ -115,10 +122,68 @@ class UpgradeTests(unittest.TestCase):
         with mock.patch.object(upgrade, "_copy", fail):
             self.assertEqual(self.run_main(), 3)
         self.assertIn("run the same command again", self.out)
-        self.assertEqual(upgrade.read_manifest(self.root).version, "1.0.0")
+        self.assertEqual(self.manifest(self.root).version, "1.0.0")
         self.assertEqual(self.run_main(), 1)
-        self.assertEqual(upgrade.read_manifest(self.root).version, "1.1.0")
+        self.assertEqual(self.manifest(self.root).version, "1.1.0")
         self.assertEqual(self.read("agent/kit/new.py"), "2")
+
+    def test_interrupted_pending_write_preserves_previous_file_and_can_be_repeated(self):
+        write(self.root, upgrade.PENDING, "{}\n")
+        self.commit()
+        real = Path.write_text
+
+        def fail(path, text, **kwargs):
+            if path.name == Path(upgrade.PENDING).name:
+                count = real(path, text[:1], **kwargs)
+                if error == "short write":
+                    return count
+                raise OSError("disk full")
+            return real(path, text, **kwargs)
+
+        for error in ("disk full", "short write"):
+            with self.subTest(error), mock.patch.object(Path, "write_text", fail):
+                self.assertEqual(self.run_main(), 3)
+                self.assertIn(error, self.out)
+                self.assertEqual(self.read(upgrade.PENDING), "{}\n")
+                self.assertEqual(self.manifest(self.root).version, "1.0.0")
+        self.assertEqual(self.run_main(), 1, self.out)
+        self.assertEqual(set(upgrade.still_pending(self.root)), {"AGENTS.md", "agent/rules/both.yml"})
+        self.assertEqual(self.manifest(self.root).version, "1.1.0")
+
+    def test_sparse_init_preserves_custom_root_copy(self):
+        write(self.root, ".codex/hooks.json", "mine")
+        self.commit()
+        git(self.root, "sparse-checkout", "set", "--cone", "agent", "src")
+        self.assertIsNone(self.read(".codex/hooks.json"))
+        with mock.patch.object(initcmd, "repo_root", return_value=self.root), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(initcmd.main([]), 3)
+        self.assertIn("sparse checkout", err.getvalue())
+        self.assertEqual(git(self.root, "status", "--porcelain"), "")
+        git(self.root, "sparse-checkout", "disable")
+        self.assertEqual(self.read(".codex/hooks.json"), "mine")
+
+    def test_missing_skipped_file_is_preserved_even_without_sparse_mode(self):
+        name = ".codex/hooks.json"
+        git(self.root, "update-index", "--skip-worktree", name)
+        (self.root / name).unlink()
+        self.assertEqual(self.run_main(), 3)
+        self.assertIn("skip-worktree", self.out)
+        self.assertFalse((self.root / name).exists())
+        self.assertEqual(self.manifest(self.root).version, "1.0.0")
+
+    def test_sparse_upgrade_cannot_advance_the_manifest(self):
+        git(self.root, "sparse-checkout", "set", "--cone", "agent/kit", "src")
+        self.assertIsNone(self.read("agent/rules/shipped.yml"))
+        for args in ([], ["--force"], ["--dry-run"], ["--release", "1.2.0"]):
+            self.assertEqual(self.run_main(*args), 3)
+            self.assertIn("sparse checkout", self.out)
+        self.assertEqual(git(self.root, "status", "--porcelain"), "")
+        self.assertFalse((self.root / upgrade.ASIDE).exists())
+        self.assertEqual(self.manifest(self.root).version, "1.0.0")
+        git(self.root, "sparse-checkout", "disable")
+        self.assertEqual(self.run_main(), 1, self.out)
+        self.assertEqual(self.read("agent/rules/shipped.yml"), "2")
 
     def test_dry_run_changes_nothing(self):
         self.assertEqual(self.run_main("--dry-run"), 1)
@@ -216,6 +281,32 @@ class UpgradeTests(unittest.TestCase):
         self.run_main("--force")
         self.assertEqual(outside.read_text(), "1")
         self.assertEqual(self.read("agent/kit/a.py"), "2")
+        saved = self.root / ".agent-state/upgrade/1.1.0/replaced/agent/kit/a.py"
+        self.assertEqual(os.readlink(saved), str(outside))
+
+    @unittest.skipIf(os.name == "nt", "symbolic links need a privilege on Windows")
+    def test_force_preserves_each_dangling_link(self):
+        path = self.root / "agent/kit/a.py"
+        for target in ("../first", "../second"):
+            path.unlink()
+            path.symlink_to(target)
+            self.commit()
+            self.assertEqual(self.run_main("--force"), 1, self.out)
+            self.assertEqual(self.read("agent/kit/a.py"), "2")
+        aside = self.root / ".agent-state/upgrade/1.1.0"
+        self.assertEqual(os.readlink(aside / "replaced/agent/kit/a.py"), "../first")
+        self.assertEqual(os.readlink(aside / "replaced-2/agent/kit/a.py"), "../second")
+
+    def test_force_stops_before_replacing_a_file_if_its_backup_is_wrong(self):
+        def corrupt(source, target, **kwargs):
+            target.write_bytes(b"incomplete")
+
+        with mock.patch.object(shutil, "copy", corrupt):
+            self.assertEqual(self.run_main("--force"), 3)
+        self.assertIn("could not verify backup", self.out)
+        self.assertEqual(self.read("agent/rules/both.yml"), "mine")
+        self.assertEqual(self.read("agent/kit/a.py"), "1")
+        self.assertEqual(self.manifest(self.root).version, "1.0.0")
 
     @unittest.skipIf(os.name == "nt", "symbolic links need a privilege on Windows")
     def test_folders_outside_the_repository_are_left_alone(self):
@@ -258,7 +349,7 @@ class UpgradeTests(unittest.TestCase):
     @unittest.skipUnless(IS_BUILD_REPO, "not the harness build repository")
     def test_manifest_is_current(self):
         root = KIT.parents[1]
-        self.assertEqual(upgrade.read_manifest(root).files, upgrade.shipped_files(root),
+        self.assertEqual(self.manifest(root).files, upgrade.shipped_files(root),
                          "run: cli.py upgrade --release VERSION")
 
 

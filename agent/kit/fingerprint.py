@@ -46,7 +46,7 @@ DIRTY_PAGES = Path("/proc/sys/vm")  # where Linux says how long that may take
 
 
 def tree_hash(root: Path) -> str:
-    """SHA-256 over (path, content hash) of every tracked or non-ignored file.
+    """SHA-256 over paths, content and POSIX execute bits of tracked or non-ignored files.
 
     A deleted file is left out, so that committing the deletion changes nothing.
     """
@@ -160,13 +160,12 @@ def changed_files(root: Path, base_ref: str, tier: str = "fast") -> list[str]:
 
     Also listed, because git cannot say whether they changed: files whose
     changes it was told to hide, and links to something it does not track. A
-    changed submodule adds an entry such as `lib/`, which `glob_match` takes as
+    changed submodule or directory link adds an entry such as `lib/`, which `glob_match` takes as
     "unknown files below lib"."""
     root = Path(root)
-    if not _in_git(root) or _resolve(root, "HEAD") is None:
-        return _list_files(root)
-    if not _git_files(root):
-        return _list_files(root)  # an outer repository ignores this folder
+    if not _in_git(root) or _resolve(root, "HEAD") is None or not _git_files(root):
+        names = _list_files(root)  # also when an outer repository ignores this folder
+        return _clean(names + [p + "/" for p in names if (root / p).is_symlink() and os.path.isdir(root / p)])
     # Without a common commit (shallow clone or unrelated history), comparing with
     # the ref itself lists too many files, never too few.
     bases = comparison_bases(root, base_ref, tier) or [_resolve(root, _qualified(root, base_ref)) or "HEAD"]
@@ -193,10 +192,24 @@ def sparse_files(root: Path) -> list[str]:
     """Files that are not on disk because this is a sparse checkout. Nobody can tell
     these from files that someone deleted and then marked skip-worktree."""
     root = Path(root)
-    missing = [p for p in _flagged(root, only_skipped=True) if not os.path.lexists(root / p)]
+    missing = _missing_skipped(root)
     if not missing or _git(root, "config", "--type=bool", "core.sparseCheckout").stdout.strip() != b"true":
         return []
-    return _clean(missing)
+    return missing
+
+
+def _missing_skipped(root: Path) -> list[str]:
+    return _clean([p for p in _flagged(root, only_skipped=True) if not os.path.lexists(root / p)])
+
+
+def require_materialized(root: Path, operation: str) -> None:
+    """A missing file may be a customized tracked file outside the sparse checkout."""
+    # Also protect missing files manually marked skip-worktree without sparse mode.
+    missing = _missing_skipped(root)
+    if missing:
+        raise HarnessError(
+            f"{operation} needs a full checkout. A sparse checkout or skip-worktree omits {len(missing)} "
+            f"tracked file(s), including {missing[0]!r}. Run it in a full worktree")
 
 
 def ref_exists(root: Path, ref: str) -> bool:
@@ -496,7 +509,9 @@ def _read_memory(path: Path, ref: str) -> dict[str, tuple[str, bool]]:
     entries = {}
     for tier in registry.TIERS:
         entry = data.get(tier)
-        commit = entry.get("commit") if isinstance(entry, dict) else None
+        if not isinstance(entry, dict):
+            continue
+        commit = entry.get("commit")
         if isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40,64}", commit):
             entries[tier] = (commit, entry.get("passed") is True)
     return entries
@@ -534,17 +549,19 @@ def _git_changes(root: Path, base: str) -> list[str]:
     # The second one finds staged changes that the working tree has since undone.
     fields = _names(_git_ok(root, *diff, base, "--"))
     fields += _names(_git_ok(root, *diff, "--cached", "HEAD", "--"))
-    names, submodules = [], []
+    names, folders = [], []
     for modes, name in zip(fields[::2], fields[1::2]):
         names.append(name)
-        if "160000" in modes[1:].split()[:2]:
-            submodules.append(name + "/")
+        old, new = modes[1:].split()[:2]
+        # Git does not say whether a removed link used to point to a directory.
+        if "160000" in (old, new) or (old == "120000" and new != old):
+            folders.append(name + "/")
     names += [name for name in _names(_git_ok(root, "ls-files", "-o", "--exclude-standard", "-z"))
               if not _is_device(root / name)]
     # Git says nothing about files in the folder of a submodule that was never fetched.
     names += [name for name in _gitlinks(root) if _is_unfilled(root / name) and _walk(root / name)]
     # Not expanded: a submodule's files may be gone or never fetched.
-    return _expand(root, names) + submodules
+    return _expand(root, names) + folders
 
 
 def _is_device(path: Path) -> bool:
@@ -675,6 +692,11 @@ def _walk(root: Path, limit: int | None = None) -> list[str]:
     return out
 
 
+def _execute_bits(mode: int) -> int:
+    """The owner's only, as in git: the umask of a checkout decides about the others."""
+    return mode & stat.S_IXUSR if os.name == "posix" else 0
+
+
 def _entry(path: Path, digests: _Digests) -> str | None:
     """What to hash for one path, or None if it does not exist."""
     try:
@@ -682,11 +704,12 @@ def _entry(path: Path, digests: _Digests) -> str | None:
         if stat.S_ISCHR(mode):  # Claude's sandbox puts these where a file may not be created
             return None
         if stat.S_ISREG(mode):
-            return digests.of(path)
+            return f"{_execute_bits(mode)}:{digests.of(path)}"
         if stat.S_ISLNK(mode):
             link = hashlib.sha256(os.fsencode(os.readlink(path))).hexdigest()
             # Also cover the target: it may be ignored or outside the tree.
-            return f"LINK:{link}:{digests.of(path) if _leads_to_file(path) else ''}"
+            target = f"{_execute_bits(path.stat().st_mode)}:{digests.of(path)}" if _leads_to_file(path) else ""
+            return f"LINK:{link}:{target}"
         return "DIRECTORY" if stat.S_ISDIR(mode) else "SPECIAL"
     except (FileNotFoundError, NotADirectoryError):
         return None
@@ -927,7 +950,7 @@ def _dated_digest(linked: _Linked) -> str:
             continue
         except OSError as exc:
             raise _unreadable(path, exc) from exc
-        total.update(_encode(name) + f"\0{_stamp(info)[:3]}\n".encode("ascii"))
+        total.update(_encode(name) + f"\0{_stamp(info)[:3]}:{_execute_bits(info.st_mode)}\n".encode("ascii"))
     return "BY-DATE:" + total.hexdigest()
 
 
@@ -962,6 +985,7 @@ def _changed_links(tree: _Tree, changed: list[str]) -> list[str]:
             end is not None and (end in touched or exact.intersection(_with_parents(end)))
             for end in ends)]
         out += fresh
+    out += [rel + "/" for rel in targets if rel in exact and os.path.isdir(tree.root / rel)]
     return out
 
 

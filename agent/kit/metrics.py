@@ -32,6 +32,7 @@ import re
 import statistics
 import subprocess
 import sys
+from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 
 FIELDS = "number,title,body,url,author,labels,createdAt,mergedAt"
@@ -92,7 +93,7 @@ def reverted(later: dict) -> set[int]:
             if (match[1] or "").lower() in ("", _repository(later))}
 
 
-def refers_to(later: dict, earlier: dict, prs: list[dict] = ()) -> bool:
+def refers_to(later: dict, earlier: dict, prs: Iterable[dict] = ()) -> bool:
     """`prs` holds all others: a title can occur more than once."""
     named = reverted(later)
     if named:

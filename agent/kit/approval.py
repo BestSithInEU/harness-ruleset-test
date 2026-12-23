@@ -38,7 +38,7 @@ DECISIONS = ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")  # a comment does not
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args: Any) -> None:
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
         return None  # it would take the token along
 
 
@@ -77,9 +77,9 @@ def changed_files(github: GitHub, base: str, head: str) -> set[str]:
     # The three dots mean: from the merge-base on.
     left = github.get(f"compare/{base}...{head}", per_page=1)["merge_base_commit"]
     old, new = _sha(left["commit"]["tree"]["sha"]), _sha(github.get(f"git/commits/{head}")["tree"]["sha"])
-    trees = [_tree(github, sha, recursive=True) for sha in (old, new)]
-    if None not in trees:
-        return _differing(*trees)
+    before, after = (_tree(github, sha, recursive=True) for sha in (old, new))
+    if before is not None and after is not None:
+        return _differing(before, after)
     return _walk(github, old, new)
 
 
@@ -98,16 +98,16 @@ def _differing(old: dict[str, Any], new: dict[str, Any]) -> set[str]:
 
 def _walk(github: GitHub, old: str | None, new: str | None, prefix: str = "") -> set[str]:
     """The same for a repository too large for one answer: only into folders that differ."""
-    trees = [_tree(github, sha) if sha else {} for sha in (old, new)]
-    if None in trees:
+    before, after = (_tree(github, sha) if sha else {} for sha in (old, new))
+    if before is None or after is None:
         raise HarnessError(f"the folder {prefix!r} is too large for GitHub's API, so it cannot be judged")
     found = set()
-    for name in _differing(*trees):
-        sides = [tree.get(name) for tree in trees]
+    for name in _differing(before, after):
+        sides = before.get(name), after.get(name)
         found |= {prefix + name for side in sides if side and side[0] != "tree"}
-        folders = [side[2] if side and side[0] == "tree" else None for side in sides]
-        if any(folders):
-            found |= _walk(github, *folders, f"{prefix}{name}/")
+        old_folder, new_folder = (side[2] if side and side[0] == "tree" else None for side in sides)
+        if old_folder or new_folder:
+            found |= _walk(github, old_folder, new_folder, f"{prefix}{name}/")
     return found
 
 
@@ -215,9 +215,9 @@ def judge(github: GitHub, event: dict[str, Any], settings: registry.Settings) ->
     able = [login for login in settings.approvers if login.casefold() != author.casefold()]
     print(f"\n::error title=harness-guard::This changes protected files. It needs an approving review of commit "
           f"{head[:12]} by one of: {', '.join(able) or 'nobody but the author is in approvers'}. "
-          "After the approval, press Re-run failed jobs here.")
-    print("The approval is for this commit only: a later push needs a new one. An approval does not start this "
-          "check again. Open this run and press `Re-run failed jobs`.")
+          "This runs again after a review.")
+    print("The approval is for this commit only: a later push needs a new one. If this "
+          "does not start again within a few minutes after a review, press `Re-run failed jobs` in this run.")
     return EXIT_FAILED
 
 

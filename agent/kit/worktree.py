@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 from pathlib import Path, PurePosixPath
 
 import doctor
 import evidence
 import fingerprint
 import registry
-from util import EXIT_FAILED, EXIT_OK, ArgumentParser, HarnessError, command, repo_root, run_command, tail
+from util import EXIT_FAILED, EXIT_OK, ArgumentParser, HarnessError, command, git_env, repo_root, run_command, tail
 
 INCLUDE = ".worktreeinclude"  # the file that Claude Code reads for the same purpose
 SETUP_SECONDS = 1800
@@ -47,9 +48,9 @@ def new(root: Path, name: str, start: str | None) -> int:
     path = folder_for(root, name)
     if path.exists():
         raise HarnessError(f"{path} exists already")
-    _fetch_branch(root, name)
+    missing = _fetch_branch(root, name)
     remote = [ref for ref in fingerprint._git_ok(root, "for-each-ref", "--format=%(refname:short)", "refs/remotes")
-              .decode("utf-8", "replace").split() if ref.partition("/")[2] == name]
+              .decode("utf-8", "replace").split() if ref.partition("/")[2] == name and ref not in missing]
     if fingerprint._git(root, "show-ref", "--verify", "--quiet", f"refs/heads/{name}").returncode == 0:
         if start:
             raise HarnessError(f"the branch {name} exists already, so --from does not apply")
@@ -70,16 +71,39 @@ def new(root: Path, name: str, start: str | None) -> int:
     return setup(path)
 
 
-def setup(root: Path) -> int:
+def _ignored_destinations(root: Path, names: set[str]) -> set[str]:
+    """Ask about the destination branch. By default check-ignore also excludes
+    tracked paths, even if they are missing on disk and match an ignore rule."""
+    if not names:
+        return set()
+    data = b"".join(f"./{name}\0".encode("utf-8", "surrogateescape") for name in names)
+    result = subprocess.run(["git", "check-ignore", "--stdin", "-z"], cwd=root,
+                            env=git_env(), input=data, capture_output=True)
+    if result.returncode not in (0, 1):
+        # One path behind a link or in a submodule makes git refuse them all: find it, keep the others.
+        if len(names) > 1:
+            each = sorted(names)
+            half = len(each) // 2
+            return _ignored_destinations(root, set(each[:half])) | _ignored_destinations(root, set(each[half:]))
+        print(f"note: {result.stderr.decode('utf-8', 'replace').strip()}")
+        return set()
+    return {name.removeprefix("./") for name in fingerprint._names(result.stdout)}
+
+
+def setup(root: Path, *, setup_command: str | None = None) -> int:
     """Make a fresh checkout usable: copy local files, then run the project's command."""
     main = _main_root(root)
     if main != root and (main / INCLUDE).is_file():
         wanted = _listed(main, "--exclude-from", str(main / INCLUDE)) & _listed(main, "--exclude-standard")
+        wanted = {name for name in wanted if not name.startswith((f"{doctor.WORKTREES}/", ".agent-state/"))
+                  and not os.path.lexists(root / name)}
+        ignored = _ignored_destinations(root, wanted)
         for name in sorted(wanted):
-            if name.startswith((f"{doctor.WORKTREES}/", ".agent-state/")) or os.path.lexists(root / name):
-                continue
             if name.endswith("/"):
                 print(f"note: not copied, because it is a repository of its own: {name}")
+                continue
+            if name not in ignored:
+                print(f"note: not copied, because it is tracked or not gitignored in this worktree: {name}")
                 continue
             try:
                 (root / name).parent.mkdir(parents=True, exist_ok=True)
@@ -88,7 +112,7 @@ def setup(root: Path) -> int:
                 print(f"note: could not copy {name}: {exc}")
             else:
                 print(f"copied {name}")
-    line = registry.load(root).settings.worktree_setup
+    line = registry.load(root).settings.worktree_setup if setup_command is None else setup_command
     if not line:
         print("note: settings.worktree_setup is empty, so no dependencies were installed")
         return EXIT_OK
@@ -116,13 +140,22 @@ def _prefix(root: Path) -> str:
     return fingerprint._git_ok(root, "rev-parse", "--show-prefix").decode("utf-8", "surrogateescape").rstrip("\n")
 
 
-def _fetch_branch(root: Path, name: str) -> None:
-    """Someone may have pushed a branch of this name, or more commits to it."""
+def _fetch_branch(root: Path, name: str) -> set[str]:
+    """Fetch the branch if present. Ignore a stale tracking ref only when the
+    server confirms its absence, leaving the ref itself alone."""
     remotes = fingerprint._git_ok(root, "remote").decode("utf-8", "replace").split()
+    missing = set()
+    source = f"refs/heads/{name}"
     for remote in remotes[:3]:
-        done = run_command(["git", "fetch", "--quiet", remote, f"+refs/heads/{name}:refs/remotes/{remote}/{name}"], root, 30)
-        if (done.exit_code != 0 or done.timed_out) and "find remote ref" not in done.output:
+        done = run_command(["git", "ls-remote", "--exit-code", "--heads", remote, source], root, 30)
+        if done.exit_code == 2 and not done.timed_out:
+            missing.add(f"{remote}/{name}")
+            continue
+        if done.exit_code == 0 and not done.timed_out:
+            done = run_command(["git", "fetch", "--quiet", remote, f"+{source}:refs/remotes/{remote}/{name}"], root, 30)
+        if done.exit_code != 0 or done.timed_out:
             print(f"note: could not ask {remote} about {name}; going by what is here")
+    return missing
 
 
 def _listed(root: Path, *rule: str) -> set[str]:
@@ -163,15 +196,25 @@ def _state(root: Path, tier: str) -> str:
 
 
 def _differing(main: Path, path: Path, names: set[str]) -> list[str]:
-    """Files that are not the same in the main folder, or not there at all."""
-    return [name for name in sorted(names) if (path / name).is_file() and not (path / name).is_symlink()
-            and not ((main / name).is_file() and (main / name).read_bytes() == (path / name).read_bytes())]
+    """Keep anything we cannot establish has an identical copy in the main folder."""
+    def same(one: Path, other: Path) -> bool:
+        try:
+            if one.is_symlink() and not other.is_symlink():
+                return os.path.samefile(one, other)  # it leads to the main folder's own copy
+            if one.is_symlink() or other.is_symlink():
+                return one.is_symlink() and other.is_symlink() and os.readlink(one) == os.readlink(other)
+            return one.is_file() and other.is_file() and one.read_bytes() == other.read_bytes()
+        except OSError:
+            return False
+
+    return [name for name in sorted(names) if not same(path / name, main / name)]
 
 
 def _env_files(path: Path) -> set[str]:
     """Ignored .env and .env.* files at any depth, but not inside an ignored folder."""
     ignored = _listed(path, "--exclude-standard", "--directory")
-    return {name for name in ignored if (PurePosixPath(name).name + ".").startswith(".env.")}
+    return {name for name in ignored if (PurePosixPath(name).name + ".").startswith(".env.")
+            and not (path / name / "pyvenv.cfg").is_file()}  # a virtual environment can be made again
 
 
 def _reasons_to_keep(root: Path, path: Path) -> list[str]:
@@ -192,18 +235,24 @@ def _reasons_to_keep(root: Path, path: Path) -> list[str]:
     if not fingerprint._git_ok(path, "for-each-ref", "--contains", "HEAD", "--count=1",
                                "refs/heads", "refs/remotes", "refs/tags").strip():
         reasons.append("its last commits are on no branch; name one with `git branch NAME` there")
-    inner = [other for other in fingerprint.worktree_tops(root)
-             if other != path and other.is_relative_to(path)]
+    tops = fingerprint.worktree_tops(root)
+    if not tops:
+        raise HarnessError(f"cannot find the main checkout to compare with {path}")
+    inner = [other for other in tops if other != path and other.is_relative_to(path)]
     if inner:
         reasons.append(f"another worktree is inside it: {inner[0]}")
     drafts = [folder for folder in ("lessons", "tasks") if any((path / prefix / ".agent-state" / folder).glob("**/*"))]
     if drafts:
         reasons.append(f"it holds drafts or notes in .agent-state/{' and '.join(drafts)}")
-    changed = _differing(fingerprint.worktree_tops(root)[0], path, _env_files(path))
-    main, folder = _main_root(root), path / prefix
-    if (main / INCLUDE).is_file():
-        wanted = _listed(folder, "--exclude-from", str(main / INCLUDE)) & _listed(folder, "--exclude-standard")
-        changed += [name for name in (f"{prefix}{name}" for name in _differing(main, folder, wanted)) if name not in changed]
+    local = _env_files(path)
+    folder = path / prefix
+    wanted = set()
+    for rules in (tops[0] / prefix / INCLUDE, folder / INCLUDE):
+        if os.path.lexists(rules):
+            wanted.update(_listed(folder, "--exclude-from", str(rules)))
+    if wanted:
+        local.update(f"{prefix}{name}" for name in wanted & _listed(folder, "--exclude-standard"))
+    changed = _differing(tops[0], path, local)
     if changed:
         reasons.append(f"local files differ from those in the main folder: {', '.join(changed[:5])}")
     return reasons

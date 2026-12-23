@@ -1,7 +1,9 @@
+import base64
 import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -397,10 +399,12 @@ class DoctorTests(unittest.TestCase):
     """What doctor says about the installed files."""
 
     def setUp(self):
-        self.root = make_repo(self, entry("ok"))
+        self.root = make_repo(self, '[settings]\napprovers = ["ann", "bo"]\n' + entry("ok"))
         write(self.root, ".claude/settings.json", shipped("dot-claude/settings.json"))
         write(self.root, ".codex/hooks.json", shipped("dot-codex/hooks.json"))
         write(self.root, ".github/workflows/ci.yml", shipped("dot-github/workflows/ci.yml"))
+        write(self.root, doctor.GUARD, shipped("dot-github/workflows/harness-guard.yml"))
+        write(self.root, "agent/kit/approval.py")
         write(self.root, "AGENTS.md", shipped("AGENTS.md"))
         write(self.root, "CLAUDE.md", shipped("CLAUDE.md"))
         write(self.root, ".gitignore", ".agent-state/\n.claude/worktrees/\n")
@@ -627,20 +631,34 @@ class DoctorTests(unittest.TestCase):
         self.assertIn("In short, local only", out)
 
     def test_guard_of_the_rules(self):
-        self.assertNotIn("rules: ", self.doctor())
-        write(self.root, "agent/install/dot-github/workflows/harness-guard.yml")
+        self.assertIn("ok    rules: the local harness-guard calls approval.py with approvers ann or bo", self.doctor())
+        (self.root / doctor.GUARD).unlink()
         self.assertIn(f"warn  rules: {doctor.GUARD} is missing", self.doctor())
-        good = "on:\n  pull_request_target:\njobs:\n  harness-guard:\n    steps: []\n"
-        for text, expected in ((good, "settings.approvers in agent/checks.toml is empty"),
-                               (good.replace("_target", ""), "does not run on `pull_request_target`"),
-                               (good.replace("harness-guard", "x"), "no job named harness-guard"),
-                               (good + "      - uses: actions/checkout@x\n        with:\n          ref: ${{ github.event.pull_request.head.sha }}\n",
-                                "checks out the pull request's own code")):
-            write(self.root, doctor.GUARD, text)
-            self.assertIn(expected, self.doctor())
+        good = shipped("dot-github/workflows/harness-guard.yml")
+        command = "python3 agent/kit/approval.py"
+        for text, expected in (
+                (good.replace("_target", ""), "does not run on `pull_request_target`"),
+                (good.replace("harness-guard", "x"), "no job named harness-guard"),
+                (good.replace("github.event.repository.default_branch", "github.event.pull_request.head.sha"),
+                 "checks out the pull request's own code"),
+                (good.replace("    steps:", "    if: ${{ false }}\n    steps:"), "job has `if: false`"),
+                (good.replace("        run:", "        if: false\n        run:"), "approval step has `if: false`"),
+                (good.replace("        run:", "        continue-on-error: true\n        run:"), "has continue-on-error"),
+                (good.replace("    types:", "    paths: [docs/**]\n    types:"), "filters branches or paths"),
+                (good.replace("synchronize,", ""), "omits a pull request event"),
+                (good.replace(command, "echo " + command), "cannot verify"),
+                (good.replace(command, command + " || true"), "cannot verify"),
+                (good.replace(command, "echo ok") + "  other:\n    steps:\n      - run: " + command, "cannot verify")):
+            with self.subTest(expected):
+                write(self.root, doctor.GUARD, text)
+                out = self.doctor()
+                self.assertIn(expected, out)
+                self.assertNotIn("ok    rules:", out)
         write(self.root, doctor.GUARD, good)
-        write(self.root, "agent/checks.toml", '[settings]\napprovers = ["ann", "bo"]\n' + entry("ok"))
-        self.assertIn("ok    rules: a change to protected files needs the approval of ann or bo", self.doctor())
+        write(self.root, "agent/checks.toml", entry("ok"))
+        self.assertIn("settings.approvers in agent/checks.toml is empty", self.doctor())
+        (self.root / "agent/kit/approval.py").unlink()
+        self.assertIn("agent/kit/approval.py is missing", self.doctor())
 
     def test_sandbox_state(self):
         self.assertIn("note  sandbox: this project does not turn on", self.doctor())
@@ -665,21 +683,62 @@ class DoctorTests(unittest.TestCase):
         for rule in rules:
             rule["ruleset_id"] = 7
         errors, may = [], "never"
+        host, app, state = "github.com", 15368, "active"
+        remote = good = shipped("dot-github/workflows/harness-guard.yml")
 
         def answer(root, *args):
             if args[0] == "repo":
-                return {"nameWithOwner": "o/r", "defaultBranchRef": {"name": "main"}}
+                return {"nameWithOwner": "o/r", "defaultBranchRef": {"name": "main"},
+                        "url": f"https://{host}/o/r", "visibility": "PUBLIC"}
+            self.assertEqual(args[-2:], ("--hostname", host))
             return {"rules/branches/main": rules, "branches/main": {"protected": bool(rules)}, "codeowners/errors": {"errors": errors},
+                    "apps/github-actions": {"id": app}, "actions/workflows/harness-guard.yml": {"state": state},
+                    f"contents/{doctor.GUARD}": {"encoding": "base64", "content": base64.b64encode(remote.encode())},
+                    "actions/workflows/harness-guard.yml/runs?event=pull_request_target&per_page=1":
+                        {"workflow_runs": [{"conclusion": "success"}]},
                     "rulesets/7": {"current_user_can_bypass": may}}[args[1].removeprefix("repos/o/r/")]
 
         with mock.patch.object(doctor, "_gh", answer):
+            out = self.doctor("--github")
+            self.assertIn("In short, enforced", out)
+            self.assertIn("confirm the Actions event policy", out)
+            state = "disabled_manually"
+            out = self.doctor("--github")
+            self.assertIn("harness-guard is not active", out)
+            self.assertIn("In short, partly enforced", out)
+            state = "active"
+            with mock.patch.object(doctor, "_guard_run_problem", return_value="guard status unavailable"):
+                self.assertIn("In short, partly enforced", self.doctor("--github"))
+            checks = doctor._required_checks(rules)
+            for check in checks:
+                check["integration_id"] = 9876543
+                out = self.doctor("--github")
+                self.assertIn(f"{check['context']} must require GitHub Actions", out)
+                self.assertIn("In short, partly enforced", out)
+                check["integration_id"] = 15368
+            host, app = "git.acme.test", 77
+            self.assertIn("integration_id 77", self.doctor("--github"))
+            for check in checks:
+                check["integration_id"] = app
             self.assertIn("In short, enforced", self.doctor("--github"))
+            for remote in (good.replace("    steps:", "    if: false\n    steps:"), good.replace("approval.py", "other.py")):
+                self.assertIn("on the default branch differs", self.doctor("--github"))
+                write(self.root, doctor.GUARD, remote)
+                self.assertIn("In short, partly enforced", self.doctor("--github"))
+                write(self.root, doctor.GUARD, good)
+            remote = good
             errors, may = [{"line": 5}], "pull_requests_only"
             out = self.doctor("--github")
             self.assertIn("lines that GitHub ignores: 5", out)
             self.assertIn("may bypass the rules in a pull request", out)
             self.assertIn("In short, partly enforced", out)
             errors = []
+            (self.root / doctor.GUARD).unlink()
+            self.assertIn("In short, partly enforced", self.doctor("--github"))
+            rules[1]["parameters"]["required_status_checks"].pop()
+            out = self.doctor("--github")
+            self.assertIn("the check harness-guard is not required", out)
+            self.assertIn("In short, partly enforced", out)
             full = rules
             rules = [rule for rule in full if rule["type"] != "required_status_checks"]
             self.assertIn("In short, CI only", self.doctor("--github"))
@@ -706,15 +765,48 @@ class DoctorTests(unittest.TestCase):
         ours = [rule for rule in ruleset if rule["type"] != "required_status_checks"] + [
             {"type": "required_status_checks", "parameters": {"required_status_checks": [
                 {"context": "check-full", "integration_id": 15368}]}}]
-        self.assertEqual(doctor.github_problems(ours, False, guard=True), ["the check harness-guard is not required"])
+        self.assertEqual(doctor.github_problems(ours, False), ["the check harness-guard is not required"])
         self.assertIn("classic", doctor.github_problems([], True)[0])
-        for index, text in ((0, "pull request"), (1, "check-full is not"), (2, "force pushes")):
+        for index, text in ((0, "pull request"), (2, "force pushes")):
             found = doctor.github_problems([*ruleset[:index], *ruleset[index + 1:]], False)
             self.assertEqual([text in item for item in found], [True], found)
+        self.assertEqual(doctor.github_problems([ruleset[0], *ruleset[2:]], False),
+                         ["the check check-full is not required", "the check harness-guard is not required"])
         weak = json.loads(json.dumps(ruleset))
         weak[0]["parameters"]["require_code_owner_review"] = False
         del weak[1]["parameters"]["required_status_checks"][0]["integration_id"]
         self.assertEqual(len(doctor.github_problems(weak, False)), 2)
+        loose = {"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "check-full"}]}}
+        self.assertEqual(doctor.github_problems([*ruleset, loose], False), [])  # GitHub applies both rulesets
+
+    def test_guard_that_github_does_not_start(self):
+        for runs, policies, public, expected in (
+                (["startup_failure"], 1, True, "startup_failure"), (["success"], 0, True, None), (["failure"], 0, True, None),
+                (["skipped"], 1, True, "skipped"), ([], 0, True, ".github/actions-policy.json"),
+                ([], 1, True, "no pull_request_target run"), ([], 0, False, "no pull_request_target run")):
+            def answer(root, *args, runs=runs, policies=policies):
+                if "/contents/" in args[1]:
+                    return {"encoding": "base64", "content": base64.b64encode((root / doctor.GUARD).read_bytes())}
+                if args[1].endswith("harness-guard.yml"):
+                    return {"state": "active"}
+                if args[1].endswith("/policies"):
+                    return {"total_count": policies}
+                return {"workflow_runs": [{"conclusion": one} for one in runs]}
+            with mock.patch.object(doctor, "_gh", side_effect=answer):
+                problem = doctor._guard_run_problem(self.root, "o/r", public, "github.com")
+                if expected is None:
+                    self.assertIsNone(problem)
+                else:
+                    self.assertIn(expected, problem or "")
+        with mock.patch.object(doctor, "_gh", side_effect=doctor.HarnessError("404")):
+            self.assertIn("could not verify", doctor._guard_run_problem(self.root, "o/r", True, "github.com") or "")
+
+    def test_policy_allows_the_events_of_the_guard(self):
+        policy = json.loads(shipped("dot-github/actions-policy.json"))
+        self.assertEqual(policy["conditions"]["workflow_path"]["include"], [doctor.GUARD])
+        flow = shipped("dot-github/workflows/harness-guard.yml").split("\non:\n")[1].split("\npermissions:")[0]
+        events = re.findall(r"(?m)^  (\w+):", flow)
+        self.assertEqual(policy["rules"][0]["parameters"]["allowed_events"], events)
 
     def test_github_is_asked_only_on_request(self):
         with mock.patch.object(doctor, "_gh", side_effect=doctor.HarnessError("not signed in")) as ask:
@@ -746,7 +838,10 @@ class PrePushTests(unittest.TestCase):
         self.path = self.root.parent / "bin"
         self.path.mkdir()
         for name in ("git", "sh", "cat", "dirname", "env", "python3"):
-            (self.path / name).symlink_to(sys.executable if name == "python3" else shutil.which(name))
+            executable = sys.executable if name == "python3" else shutil.which(name)
+            if executable is None:
+                self.fail(f"required command missing from PATH: {name}")
+            (self.path / name).symlink_to(executable)
 
     def commit(self, name="x", text="1"):
         write(self.root, name, text)

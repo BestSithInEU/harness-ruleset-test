@@ -45,9 +45,20 @@ def check_named(preset: str, name: str) -> registry.Check:
     return next(check for check in checks if check.name == name)
 
 
+def command_text(check: registry.Check) -> str:
+    if not isinstance(check.run, str):
+        raise AssertionError(f"Expected a shell command for {check.name}, got {check.run!r}")
+    return check.run
+
+
 def code_owner_lines() -> list[tuple[str, str]]:
     lines = read(INSTALL / "dot-github" / "CODEOWNERS").splitlines()
-    return [tuple(line.split()) for line in lines if line.strip() and not line.startswith("#")]
+    entries = []
+    for line in lines:
+        if line.strip() and not line.startswith("#"):
+            pattern, owner = line.split()
+            entries.append((pattern, owner))
+    return entries
 
 
 def stop_hook_timeouts() -> list[int]:
@@ -89,7 +100,7 @@ class RegistryFileTests(unittest.TestCase):
             for check in registry.load_file(path).checks:
                 if "agent/kit/" in check.run:
                     with self.subTest(preset=path.stem, check=check.name):
-                        self.assertTrue(check.run.startswith(NO_PROJECT))
+                        self.assertTrue(command_text(check).startswith(NO_PROJECT))
 
     def test_every_shipped_uv_command_works_without_a_cache(self):
         # uv cannot write its cache in Codex's sandbox and would exit 2.
@@ -130,7 +141,7 @@ class RegistryFileTests(unittest.TestCase):
     def test_rust_checks_cover_every_feature(self):
         # A test behind a feature that is off never runs, and no output says so.
         for check in registry.load_file(AGENT / "presets" / "rust.toml").checks:
-            if re.match(r"cargo (check|clippy|nextest|test)|.*cargo mutants", check.run):
+            if re.match(r"cargo (check|clippy|nextest|test)|.*cargo mutants", command_text(check)):
                 self.assertIn(" --all-features", check.run, check.name)
         for command in re.findall(r"cargo (?:nextest run|test) [^`\n]*", read(AGENT / "presets" / "rust.toml")):
             self.assertIn("--all-features", command)
@@ -187,7 +198,7 @@ class RegistryFileTests(unittest.TestCase):
             for check in registry.load_file(AGENT / "presets" / f"{name}.toml").checks:
                 if check.name in ("lint", "format"):
                     with self.subTest(preset=name, check=check.name):
-                        self.assertRegex(check.run, r"(--extend-exclude|--ignore-pattern|!).*agent")
+                        self.assertRegex(command_text(check), r"(--extend-exclude|--ignore-pattern|!).*agent")
                         for command in re.findall(r"`((?:npx|ruff)[^`]*)`", check.fix):
                             self.assertRegex(command, r"(--extend-exclude|--ignore-pattern|!).*agent")
 
@@ -205,14 +216,14 @@ class RegistryFileTests(unittest.TestCase):
 
     def test_npx_never_downloads_a_missing_tool(self):
         for check in registry.load_file(AGENT / "presets" / "typescript.toml").checks:
-            for call in re.findall(r"\bnpx\b.*", check.run):
+            for call in re.findall(r"\bnpx\b.*", command_text(check)):
                 self.assertTrue(call.startswith("npx --no-install "), call)
 
     def test_commands_and_settings_name_the_same_base(self):
         for path in PRESETS:
             loaded = registry.load_file(path)
             for check in loaded.checks:
-                for ref in re.findall(r"origin/[\w-]+", check.run):
+                for ref in re.findall(r"origin/[\w-]+", command_text(check)):
                     with self.subTest(preset=path.stem, check=check.name):
                         self.assertEqual(ref, loaded.settings.base_ref)
 
@@ -384,7 +395,8 @@ class InstallFileTests(unittest.TestCase):
     def test_workflow_pins_actions_to_a_commit(self):
         for path in (INSTALL / "dot-github" / "workflows").glob("*.yml"):
             uses = re.findall(r"uses: (.*)", read(path))
-            self.assertTrue(uses)
+            without = path.name in ("harness-review.yml", "harness-rerun.yml")  # on purpose: they need none
+            self.assertEqual(bool(uses), not without, path.name)
             for action in uses:
                 self.assertRegex(action, r"^[\w.-]+/[\w./-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$")
 

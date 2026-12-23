@@ -339,6 +339,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--dry-run", action="store_true", help="only print what would happen")
     args = parser.parse_args(argv)
     root = repo_root()
+    fingerprint.require_materialized(root, "init")
 
     # Decide about the preset first, so a refusal leaves everything untouched.
     preset = _choose_preset(root, args.preset, args.force) if args.preset else None

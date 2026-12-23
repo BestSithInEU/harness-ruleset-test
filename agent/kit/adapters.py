@@ -214,7 +214,7 @@ def emit_context(agent: str, text: str, event: str = "SessionStart", note: str =
     """Add text to the agent's context, and show `note` to people.
 
     After a command this is better than a "block", for which Codex drops the output."""
-    reply = {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
+    reply: dict[str, object] = {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
     if note:
         reply["systemMessage"] = note
     return _print_json(reply)

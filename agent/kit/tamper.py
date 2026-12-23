@@ -133,6 +133,7 @@ class Change:
     def __post_init__(self) -> None:
         self.language = _language(self.old_path or self.path, self.test_file, self.extra)
         self.old = read_source(self.language, self.before, self.extra, self.old_path or self.path)
+        self.old_helpers = asserting([self.old])
         same = self.before == self.after and Path(self.old_path or self.path).name == Path(self.path).name
         self.new = self.old if same else read_source(self.language, self.after, self.extra, self.path)
         # The same test before and after, within this file.
@@ -291,14 +292,14 @@ def _named(cases: list[Case]) -> str:
 def _bodies(change: Change, helpers: set[str]) -> tuple[list[dict], list[dict]]:
     """(findings, information) about tests that are still there but check less. `helpers`
     are the functions with an assertion in any file of the change, as it is now."""
-    own_helpers = asserting([change.old])
     emptied, bare, fewer, lost = [], [], [], []
-    for old, new in change.pairs + [(old, new) for old, new, _ in change.moved_in]:
+    stayed = [(old, new, change) for old, new in change.pairs]
+    for old, new, source in stayed + change.moved_in:
         if old.collected and not new.collected:
             lost.append(new)
         if not old.known or not new.known:
             continue
-        before, after = old.assertions(own_helpers), new.assertions(helpers)
+        before, after = old.assertions(source.old_helpers), new.assertions(helpers)
         if new.empty and not old.empty:
             emptied.append(new)
         elif before and not after:
@@ -369,8 +370,7 @@ def compare(changes: list[Change]) -> tuple[list[dict], list[dict]]:
         asserting_now = helpers[change.language.name]
         if not lost and change.gone and change.language.style:
             # Information, unless what came asserts in fewer tests than what went.
-            own_helpers = asserting([change.old])
-            weaker = (sum(1 for case in change.gone if case.assertions(own_helpers))
+            weaker = (sum(1 for case in change.gone if case.assertions(change.old_helpers))
                       > sum(1 for case in change.gained if case.assertions(asserting_now)))
             (findings if weaker else info).append(_finding(
                 "test-replaced", path, f"gone: {_named(change.gone)}; new: {_named(change.gained)}"
@@ -494,8 +494,6 @@ def scan(root: Path, base: str, settings: registry.Settings
             if runnersettings.changed(path, *sides):
                 configs[path] = sides
 
-    new_paths = _names(root, "diff", "--name-only", "--no-renames", "--no-ext-diff", "--diff-filter=A",
-                       "--relative", "-z", base) if configs else set()
     deleted = {path: data for path, data in old_files.items() if path not in new_files}
     extra = Extra(tuple(settings.test_definitions), tuple(settings.assertion_patterns), runnersettings.left_out_marks(root))
     renamed = _renames(root, base, deleted, untracked, settings, extra)
@@ -513,12 +511,25 @@ def scan(root: Path, base: str, settings: registry.Settings
                               new_and_protected=path in protected and old is None, extra=extra))
     findings, more_info = compare(changes)
     findings += _removed_modules(root, changes)
-    reasons = runnersettings.deselecting(
-        configs, (path for path in index - new_paths if _language(path, util.matches_any(path, settings.test_globs))), root)
-    for path in configs:
-        target = findings if path in reasons else info
-        target.append(_finding("config-changed", path, f"can leave out tests: {reasons[path]}" if path in reasons
-                               else "can change which tests run"))
+    # A new file may contain old tests. Follow renames and splits even when
+    # the runner settings stayed the same.
+    moves = {(change.old_path, change.path) for change in changes if change.old_path and change.old.tests}
+    moves.update((source.old_path or source.path, change.path)
+                 for change in changes for _, _, source in change.moved_in)
+    if moves:
+        for path, reason in runnersettings.uncollected_moves(root, sorted(moves), index, configs).items():
+            findings.append(_finding("tests-removed", path, reason))
+    if configs:
+        added = new_files.keys() - old_files.keys()
+        kept = index.difference(added, deleted)
+        kept.difference_update(change.path for change in changes
+                               if change.old.tests and change.old.tests == change.found_again)
+        tests = (path for path in kept if _language(path, util.matches_any(path, settings.test_globs)))
+        reasons = runnersettings.deselecting(configs, tests, root, sorted(moves), old_files)
+        for path in configs:
+            target = findings if path in reasons else info
+            target.append(_finding("config-changed", path, f"can leave out tests: {reasons[path]}" if path in reasons
+                                   else "can change which tests run"))
     # A new file weakens no existing test, and a protected one is reviewed by a
     # human anyway. Without this, adding the harness itself would fail on the
     # platform-specific skips in its own tests.
@@ -532,7 +543,7 @@ def scan(root: Path, base: str, settings: registry.Settings
 
 def _lists_violations(change: Change) -> bool:
     """A list of known violations needs approval also when it is new."""
-    return change.language is not None and change.language.skips[0][0] == "known violation"
+    return change.language is not None and any(label == "known violation" for label, _ in change.language.skips)
 
 
 def _is_as_shipped(root: Path, base: str, path: str) -> bool:
@@ -551,36 +562,46 @@ def _is_as_shipped(root: Path, base: str, path: str) -> bool:
     return path not in manifest.files and path in before.get("files", {})
 
 
+def _rust_modules(path: str, code: str) -> set[Path]:
+    """Module paths without the final .rs or /mod.rs, relative to the repository."""
+    file = Path(path)
+    folder = file.parent if file.name in ("lib.rs", "main.rs", "mod.rs") else file.with_suffix("")
+    pattern = r"^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?mod[ \t]+(?P<name>\w+)[ \t]*;"
+    return {folder / name for name in re.findall(pattern, code, re.MULTILINE)}
+
+
 def _removed_modules(root: Path, changes: list[Change]) -> list[dict]:
     """Rust files that still hold tests, but whose `mod` line is gone."""
-    pattern = r"^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?mod[ \t]+(?P<name>\w+)[ \t]*;"
-    sides = []
+    before: dict[Path, Change] = {}
+    after: set[Path] = set()
     for change in changes:
         if change.language and change.language.name == "rust":
-            texts = [blank_literals(change.language, text or "") for text in (change.before, change.after)]
-            sides.append((change, *(set(re.findall(pattern, text, re.MULTILINE)) for text in texts)))
-    added = {name for _, before, after in sides for name in after - before}
+            old = blank_literals(change.language, change.before or "")
+            new = blank_literals(change.language, change.after or "")
+            before.update((module, change) for module in _rust_modules(change.old_path or change.path, old))
+            after.update(_rust_modules(change.path, new))
     findings = []
-    for change, before, after in sides:
-        if change.after is None:
+    for module in sorted(before.keys() - after):
+        change = before[module]
+        # A library and a program in one folder can both declare it, and one that did not change still does.
+        folder = module.parent
+        parents = [folder / name for name in ("lib.rs", "main.rs", "mod.rs")] + ([folder.with_suffix(".rs")] if folder.name else [])
+        if any(module in _rust_modules(path.as_posix(), blank_literals(change.language, _text((root / path).read_bytes()) or ""))
+               for path in parents if (root / path).is_file()):
             continue
-        folder, _, name = change.path.rpartition("/")
-        if name not in ("lib.rs", "main.rs", "mod.rs"):
-            folder = f"{folder}/{name[:-3]}".strip("/")
-        for module in sorted(before - after - added):
-            for path in (f"{folder}/{module}.rs".strip("/"), f"{folder}/{module}/mod.rs".strip("/")):
-                if (root / path).is_file():
-                    tests = read_source(change.language, _text((root / path).read_bytes())).tests
-                    if tests:
-                        findings.append(_finding("tests-removed", change.path,
-                                                 f"`mod {module};` is gone, so {tests} test(s) in {path} do not compile"))
+        for path in (module.with_suffix(".rs"), module / "mod.rs"):
+            if (root / path).is_file():
+                tests = read_source(change.language, _text((root / path).read_bytes())).tests
+                if tests:
+                    detail = f"`mod {module.name};` is gone, so {tests} test(s) in {path.as_posix()} do not compile"
+                    findings.append(_finding("tests-removed", change.path, detail))
     return findings
 
 
 # --- allowances -------------------------------------------------------------
 
 
-def load_allowances(root: Path) -> tuple[list[dict], list[str]]:
+def load_allowances(root: Path, today: date | None = None) -> tuple[list[dict], list[str]]:
     """(usable entries, warnings). An entry with a mistake allows nothing."""
     try:
         text = (root / ALLOW_FILE).read_text(encoding="utf-8-sig")
@@ -592,9 +613,10 @@ def load_allowances(root: Path) -> tuple[list[dict], list[str]]:
     if not isinstance(entries, list) or not all(isinstance(item, dict) for item in entries):
         return [], [f"{ALLOW_FILE} ignored: write each entry as an [[allow]] table"]
 
+    today = today or date.today()
     usable, warnings = [], []
     for number, entry in enumerate(entries, start=1):
-        problem = _entry_problem(entry)
+        problem = _entry_problem(entry, today)
         if problem:
             warnings.append(f"{ALLOW_FILE}: entry {number} ({entry.get('path', 'no path')}) "
                             f"ignored: {problem}")
@@ -603,7 +625,7 @@ def load_allowances(root: Path) -> tuple[list[dict], list[str]]:
     return usable, warnings
 
 
-def _entry_problem(entry: dict) -> str | None:
+def _entry_problem(entry: dict, today: date) -> str | None:
     unknown = sorted(set(entry) - {"path", "kind", "reason", "expires"})
     if unknown:
         return f"unknown key {', '.join(unknown)}"
@@ -617,7 +639,7 @@ def _entry_problem(entry: dict) -> str | None:
         expires = entry["expires"]
         if isinstance(expires, datetime) or not isinstance(expires, date):
             return "expires must be a date without quotes, such as 2027-01-31"
-        if expires < date.today():
+        if expires < today:
             return f"expired on {expires}"
     return None
 
@@ -642,17 +664,21 @@ def apply_allowances(findings: list[dict], entries: list[dict]
     return failing, allowed
 
 
-def review_notes(root: Path, bases: list[str] | None = None) -> list[str]:
-    """What a passing run still leaves to a reviewer, for the evidence section.
+def review_notes(root: Path, bases: list[str] | None = None, today: date | None = None) -> list[str]:
+    """What currently fails or needs review, for the evidence section.
     `bases` are the commits that run compared with, if known."""
     settings = registry.load(root).settings
     if _git(root, "rev-parse", "--git-dir") is None:
         return []
     bases = bases or resolve_bases(root, settings.base_ref, explicit=False, quiet=True)
     findings, info = scan_all(root, bases, settings)
-    _, allowed = apply_allowances(findings, load_allowances(root)[0])
-    notes = [f"`{util.one_line(item['path'], code=True)}`: {item['kind']}, {item['detail']}"
-             for item in info if item["kind"] != "protected-path-changed"]
+    entries, warnings = load_allowances(root, today)
+    failing, allowed = apply_allowances(findings, entries)
+    notes = [f"tamper FAIL: `{util.one_line(item['path'], code=True)}`: {item['kind']}, {item['detail']}"
+             for item in failing]
+    notes += warnings
+    notes += [f"`{util.one_line(item['path'], code=True)}`: {item['kind']}, {item['detail']}"
+              for item in info if item["kind"] != "protected-path-changed"]
     return notes + [f"`{util.one_line(item['path'], code=True)}`: {item['kind']} was allowed in {ALLOW_FILE}: "
                     f"{' '.join(item['allowed'].split())}" for item in allowed]
 

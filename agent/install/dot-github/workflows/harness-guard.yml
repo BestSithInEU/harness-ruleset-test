@@ -11,8 +11,8 @@
 # - The token can only read, and is given to one step.
 # - The job must keep the name `harness-guard`: the ruleset requires it. Do not add
 #   `paths:`, `branches:` or a job-level `if:`: a skipped job counts as passed.
-# - An approval does not start this again. After it, a person presses "Re-run failed jobs"
-#   in this run. `pull_request_review` would start it, but in the pull request's version.
+# - An approval does not start this again by itself: harness-rerun.yml does that. If it does
+#   not, a person presses "Re-run failed jobs" in this run. `pull_request_review` would start it, but in the pull request's version.
 # - Someone who can push workflows can add one that reports the same name. So the ruleset
 #   also asks for a code owner's review, and an agent's token should have no permission
 #   for workflows (agent/docs/setup.md, step 7).

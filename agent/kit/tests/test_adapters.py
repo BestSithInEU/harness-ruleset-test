@@ -219,8 +219,14 @@ class InstalledFiles(unittest.TestCase):
 
     def handlers(self, name):
         """(event of the agent, matcher, our event, handler)"""
+        def hook_event(command):
+            match = re.search(r"cli\.py\W+hook (\S+)", command)
+            if not match:
+                self.fail(f"No hook event in {command!r}")
+            return match[1]
+
         config = json.loads((self.INSTALL / name).read_text(encoding="utf-8"))
-        return [(event, group.get("matcher"), re.search(r"cli\.py\W+hook (\S+)", handler["command"])[1], handler)
+        return [(event, group.get("matcher"), hook_event(handler["command"]), handler)
                 for event, groups in config["hooks"].items() for group in groups for handler in group["hooks"]]
 
     def test_events_and_commands(self):
@@ -288,7 +294,10 @@ class Launcher(unittest.TestCase):
         self.bin = self.root.parent / "bin"
         self.bin.mkdir()
         for tool in self.TOOLS:
-            (self.bin / tool).symlink_to(shutil.which(tool))
+            found = shutil.which(tool)
+            if found is None:
+                self.fail(f"Required tool {tool} is missing")
+            (self.bin / tool).symlink_to(found)
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         self.env |= {"PATH": str(self.bin), "CLAUDE_PROJECT_DIR": str(self.root)}
         subprocess.run(["git", "init", "-q"], cwd=self.root, check=True, env=self.env)
@@ -304,7 +313,7 @@ class Launcher(unittest.TestCase):
     def python(self, name):
         self.tool(name, f'exec "{sys.executable}" "$@"')
 
-    def run_hook(self, agent, event, shell="sh", **payload):
+    def run_hook(self, agent, event, shell="sh", /, **payload):
         name = {"claude": "dot-claude/settings.json", "codex": "dot-codex/hooks.json"}[agent]
         config = json.loads((KIT.parent / "install" / name).read_text(encoding="utf-8"))
         command = next(handler["command"] for groups in config["hooks"].values() for group in groups
@@ -348,9 +357,9 @@ exec "''' + sys.executable + '" "$@"')
         # Codex starts hooks with the shell of the user.
         self.python("python3")
         for shell in ("bash", "zsh", "fish"):
-            if shutil.which(shell):
+            if found := shutil.which(shell):
                 with self.subTest(shell):
-                    self.assertWorks("codex", shutil.which(shell))
+                    self.assertWorks("codex", found)
 
     def test_nothing_starts(self):
         for tools in ({}, {"uv": "exit 2", "python3": "exit 1", "python": "exit 127"}):

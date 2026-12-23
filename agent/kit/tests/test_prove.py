@@ -70,6 +70,32 @@ class ProveTests(unittest.TestCase):
         self.assertIn("tests/test_add.py", self.out)
         self.assertNotIn("test_old", self.out)
 
+    def test_each_run_starts_clean(self):
+        self.fix()
+        write(self.root, "tests/test_output.py", test_file(
+            "from pathlib import Path; p = Path('output.txt'); self.assertFalse(p.exists()); p.touch()"))
+        self.assertEqual(self.run_main(), 1, self.out)
+        self.assertIn("NOT PROVED", self.out)
+
+    def test_uncommitted_setup_builds_each_version(self):
+        self.fix()
+        setup = f"{PYTHON} -c \"import shutil; shutil.copy('src/calc.py', 'src/generated.py')\""
+        with (self.root / "agent/checks.toml").open("a", encoding="utf-8") as config:
+            config.write(f"worktree_setup = {json.dumps(setup)}\n")
+        write(self.root, "tests/test_generated.py", test_file(
+            "self.assertEqual(generated.add(1, 1), 2)", "import generated\n"))
+        self.assertEqual(self.run_main(), 0, self.out)
+        self.assertIn("proved: at least one", self.out)
+        self.assertIn("0 != 2", self.out)
+        self.assertFalse((self.root / "src/generated.py").exists())
+
+    def test_base_setup_failure_is_inconclusive(self):
+        self.make(worktree_setup=f"{PYTHON} -c \"import sys; sys.exit('a + b' not in open('src/calc.py').read())\"")
+        self.fix()
+        write(self.root, "tests/test_add.py", test_file("self.assertEqual(calc.add(1, 1), 2)"))
+        self.assertEqual(self.run_main(), 3, self.out)
+        self.assertIn("could not be set up", self.out)
+
     def test_nothing_to_prove(self):
         self.fix()
         self.assertEqual(self.run_main(), 0)
@@ -117,7 +143,8 @@ class ProveTests(unittest.TestCase):
         self.assertIn("could not start", self.out)
 
     def test_own_test_definitions_count(self):
-        self.make(f"{PYTHON} -c \"import sys; sys.exit('a + b' not in open('src/calc.py').read())\"",
+        self.make(f"{PYTHON} -c \"import sys; fail = 'a + b' not in open('src/calc.py').read(); "
+                  "print('1 failed' if fail else '1 passed'); sys.exit(fail)\"",
                   test_definitions=[r'^my_case\("(\w+)"'])
         self.fix()
         write(self.root, "tests/adds.cases", 'my_case("adds", 1, 1, 2)\n')
@@ -161,6 +188,22 @@ class ProveTests(unittest.TestCase):
         self.assertEqual(self.run_main(), 0, self.out)
         self.assertFalse((self.root / "made").exists())
 
+    @unittest.skipIf(os.name == "nt", "needs symbolic links")
+    def test_base_link_cannot_substitute_a_different_test(self):
+        outside = self.root.parent / "outside"
+        other = write(outside, "test_add.py", test_file("self.fail()"))
+        (self.root / "tests/test_old.py").unlink()
+        (self.root / "tests").rmdir()
+        (self.root / "tests").symlink_to(outside)
+        self.commit()
+        git(self.root, "branch", "-f", "main")
+        (self.root / "tests").unlink()
+        self.fix()
+        write(self.root, "tests/test_add.py", test_file("self.assertTrue(calc.add)"))
+        self.assertEqual(self.run_main(), 3, self.out)
+        self.assertIn("through a link", self.out)
+        self.assertEqual(other.read_text(), test_file("self.fail()"))
+
     def test_tests_inside_the_code_are_named(self):
         write(self.root, "src/lib.rs", "#[test]\nfn it_works() {}\n")
         self.assertEqual(self.run_main(), 0)
@@ -181,6 +224,85 @@ class ProveTests(unittest.TestCase):
         for text in ("AssertionError: 0 != 2", "assertion `left == right` failed", "FAILED (failures=1)",
                      "AttributeError: 'NoneType' object has no attribute 'name'", "TypeError: x is not iterable"):
             self.assertNotRegex(text, prove.NOT_RUN)
+
+
+class RunnerResults(unittest.TestCase):
+    def verdict(self, code, output, **kwargs):
+        result = prove.CommandResult(code, output, 0.1, False, **kwargs)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(prove._verdict(result, ["tests/example"], False), 0)
+        return out.getvalue().splitlines()[-1]
+
+    def test_test_failure_summaries(self):
+        for code, output in (
+            (1, "1 failed, 2 passed in 0.10s"),
+            (1, "==== 1 failed in 0.10s ===="),
+            (1, "Test Files  1 failed (1)\n     Tests  \033[31m1 failed\033[0m (1)"),
+            (101, "running 0 tests\nrunning 2 tests\ntest result: FAILED. 1 passed; 1 failed; 0 ignored"),
+            (1, "Failed!  - Failed:     1, Passed:     2, Skipped:     0, Total:     3"),
+            (2, "Test run summary: Failed!\n  total: 1\n  failed: 1\n  succeeded: 0\n  skipped: 0"),
+            (1, "Test Suites: 1 failed, 1 total\nTests:       2 failed, 1 passed, 3 total\nSnapshots:   0 total"),
+            (2, "  1 passing (6ms)\n  2 failing\n\n  1) p:\n"),
+            (1, "\u2139 tests 2\n\u2139 pass 1\n\u2139 fail 1\n"),
+            (100, "     Summary [   0.003s] 2 tests run: 1 passed, 1 failed, 0 skipped"),
+            (1, "--- FAIL: TestPay (0.00s)\n    pay_test.go:3: x\nFAIL"),
+            (1, "=== short test summary info ===\nFAILED tests/test_a.py::test_p - assert 1 == 2"),  # -q twice
+            (2, "1 failed in 0.10s\nmake: *** [Makefile:2: test] Error 1"),
+            (1, "ERROR: test_it (test_a.T.test_it)\nZeroDivisionError: x\nRan 1 test in 0.0s\n\nFAILED (errors=1)"),
+            (1, "No test is available in E.dll. Make sure\nFailed!  - Failed:     1, Passed:     2, Skipped:     0"),
+        ):
+            with self.subTest(output=output):
+                self.assertTrue(self.verdict(code, output).startswith("proved:"))
+
+    def test_weak_proof(self):
+        for code, output in (
+            (2, "collected 0 items / 1 error\nModuleNotFoundError: No module named 'calc'\n1 error during collection"),
+            (1, "Error: Failed to resolve import 'calc'\nTest Files  1 failed (1)\nTests  no tests"),
+            (1, "ReferenceError: calc is not defined\nTests  1 failed (1)"),
+            (101, "error[E0425]: cannot find value"),
+            (4, "ImportError while loading conftest '/x/conftest.py'.\nModuleNotFoundError: No module named 'calc'"),
+            (1, "Cannot find module './calc' from 'a.test.js'\nTest Suites: 1 failed, 1 total\nTests:       0 total"),
+            (1, " Exception during run: Error: Cannot find module './calc'"),
+            (1, "./a_test.go:3:27: undefined: nope\nFAIL\tm [build failed]"),
+            (1, "Calc.cs(1,1): error CS0103: The name 'calc' does not exist"),
+        ):
+            with self.subTest(output=output):
+                self.assertTrue(self.verdict(code, output).startswith("weak proof:"))
+
+    def test_successful_commands_without_test_projects(self):
+        self.assertTrue(prove._empty_suite("pytest -q", "1 skipped in 0.01s"))
+        self.assertFalse(prove._empty_suite("pytest -q", "1 passed, 1 skipped in 0.01s"))
+        self.assertTrue(prove._empty_suite("npx vitest run", "Test Files  1 passed\n  Tests  2 skipped (2)"))
+        self.assertFalse(prove._empty_suite("npx vitest run", "  Tests  1 passed | 1 skipped (2)"))
+        self.assertTrue(prove._empty_suite("dotnet test", "Restored Sample.csproj (in 150 ms)."))
+        self.assertFalse(prove._empty_suite("dotnet test", "Passed!  - Failed:    0, Passed:     2, Skipped:    0"))
+        self.assertFalse(prove._empty_suite("dotnet test", "Test run summary: Passed!\n  succeeded: 1"))
+        empty = "test result: ok. 0 passed; 0 failed; 0 ignored\n"
+        self.assertTrue(prove._empty_suite("cargo test --workspace", empty))
+        self.assertFalse(prove._empty_suite("cargo test --workspace", empty + "test result: ok. 2 passed; 0 failed;"))
+
+    def test_a_project_without_tests_beside_one_with_tests(self):
+        for output in ("No test is available in E.dll. Make sure\nPassed!  - Failed:     0, Passed:     1, Skipped:     0",
+                       "No test files found, exiting with code 0\n Test Files  1 passed (1)\n      Tests  2 passed (2)",
+                       "Ran 0 tests in 0.0s\n\nOK\nRan 3 tests in 0.0s\n\nOK"):
+            with self.subTest(output=output):
+                self.assertFalse(prove._failed(prove.CommandResult(0, output, 0.1, False)))
+
+    def test_empty_collection_or_runner_error_is_inconclusive(self):
+        for code, output in (
+            (5, "no tests ran in 0.01s"), (0, "Ran 0 tests in 0.0s\nOK"),
+            (0, "No test files found, exiting with code 0"),
+            (1, "Test Files  1 failed (1)\nTests  no tests"),
+            (1, ""), (1, "ModuleNotFoundError: No module named 'runner'"),
+            (4, "ERROR: unrecognized arguments"), (1, "package: error NU1301: source unavailable"),
+            (1, "1 error in 0.10s"), (137, "1 failed"),
+            (1, "ERROR: setUpClass (test_a.T)\nZeroDivisionError: x\nRan 0 tests in 0.0s\n\nFAILED (errors=1)"),
+            (1, "No test files found, exiting with code 1\nTest Files  1 passed (1)"),
+        ):
+            with self.subTest(output=output), self.assertRaises(prove.HarnessError):
+                self.verdict(code, output)
+        with self.assertRaises(prove.HarnessError):
+            self.verdict(1, "1 failed", flooded=True)
 
 
 if __name__ == "__main__":
