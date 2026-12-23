@@ -13,7 +13,7 @@ import evidence
 import fingerprint
 import registry
 from util import (
-    EXIT_FAILED, EXIT_OK, MAX_OUTPUT_BYTES, ArgumentParser, CommandResult, HarnessError, command,
+    EXIT_FAILED, EXIT_OK, EXIT_USAGE, MAX_OUTPUT_BYTES, ArgumentParser, CommandResult, HarnessError, command,
     matches_any, one_line, repo_root, run_command, tail,
 )
 
@@ -62,6 +62,7 @@ def run_tier(
     # files or makes the tree unstable.
     stats = fingerprint.stat_state(root)
     before = fingerprint.tree_hash(root)
+    valid_through = evidence.valid_through(root, reg.settings)
     changed: list[str] = []
     if not all_checks and any(c.paths for c in checks):
         changed = fingerprint.changed_files(root, base_ref, tier)
@@ -100,7 +101,12 @@ def run_tier(
             why = f"the tier's {deadline_s:g}s budget ran out" if cut_short else f"limit {limit:g}s"
             text = tail(f"{outcome.output.rstrip()}\nstopped after {outcome.duration_s:.1f}s: {why}")
         code = None if outcome.timed_out or outcome.flooded or not outcome.started else outcome.exit_code
-        results.append(_result(check, status, code, outcome.duration_s, text))
+        result = _result(check, status, code, outcome.duration_s, text)
+        if status == "pass" and _is_proof(check):
+            verdict = tail(outcome.output, max_lines=1)
+            if verdict.startswith(("proved:", "weak proof:", "nothing to prove:")):
+                result["proof"] = verdict
+        results.append(result)
 
     # An edit that was undone leaves the same hash, but the checks may have seen it.
     after = fingerprint.tree_hash(root)
@@ -109,7 +115,7 @@ def run_tier(
     touched = [name for name in fingerprint.touched(stats, fingerprint.stat_state(root))
                if not matches_any(name, expected)]
     stable = after == before and not touched
-    overall = _overall(results, stable, out_of_time)
+    overall = _overall(results, stable and not evidence.expired(valid_through), out_of_time)
     held_by: list[str] = []
     if overall == "pass" and not not_recorded and fingerprint.head_commit(root) == head:
         # A fast pass says nothing about checks that only the full tier has.
@@ -132,11 +138,19 @@ def run_tier(
         "overall": overall,
         "results": results,
     }
+    if valid_through:
+        record["valid_through"] = valid_through
     if not_recorded:
         record["not_recorded"] = not_recorded
     else:
         evidence.save(root, record)
     return record
+
+
+def _is_proof(check: registry.Check) -> bool:
+    args = check.run.split() if isinstance(check.run, str) else check.run
+    return check.name == "prove" or any(
+        arg.endswith("cli.py") and command == "prove" for arg, command in zip(args, args[1:]))
 
 
 def _status(check: registry.Check, outcome: CommandResult) -> str:
@@ -146,6 +160,8 @@ def _status(check: registry.Check, outcome: CommandResult) -> str:
         return "timeout"
     if outcome.exit_code == 0:
         return "pass"
+    if outcome.exit_code == EXIT_USAGE and _is_proof(check):
+        return "error"
     if isinstance(check.run, str) and outcome.exit_code in _SHELL_CANNOT_START:
         return "error"
     return "fail" if check.blocking else "warn"
@@ -184,6 +200,8 @@ def summary(record: dict[str, Any]) -> str:
         extra = f", exit {r['exit_code']}" if r["exit_code"] else ""
         extra += "" if r["blocking"] else ", non-blocking"
         lines.append(f"  {r['status']:<8} {r['name']} ({r['duration_s']:.1f}s{extra})")
+        if r.get("proof"):
+            lines.append(f"    {one_line(r['proof'])}")
         if r["status"] != "pass":
             lines += [f"    | {line}" for line in r["output_tail"].splitlines()]
             if r["fix"]:
@@ -195,6 +213,8 @@ def summary(record: dict[str, Any]) -> str:
         lines.append("  WARNING: no check ran, so nothing was verified.")
     if record["base_ref_resolved"] is False:
         lines.append(f"  WARNING: {evidence.unresolved_base(record)}")
+    if evidence.expired(record.get("valid_through")):
+        lines.append("  An allowance or document review reached its deadline. Run the checks again.")
     if record["base_held_by"]:
         lines.append("  This commit is not remembered as passed, because files differ from it "
                      f"({one_line(', '.join(record['base_held_by']))}). Commit, ignore or remove them.")

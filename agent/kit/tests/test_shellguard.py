@@ -1,5 +1,6 @@
 """Shell guard: the text of commands, and protected files before and after them."""
 
+import errno
 import json
 import os
 import subprocess
@@ -312,7 +313,8 @@ class Files(Repo):
         self.state("").mkdir(parents=True)
         for name, days in (("old.shell.json", 30), ("recent.shell.json", 1), ("old.unverified.json", 30)):
             self.state(name).write_text("[]", encoding="utf-8")
-            os.utime(self.state(name), (time.time() - days * 86400,) * 2)
+            when = time.time() - days * 86400
+            os.utime(self.state(name), (when, when))
         self.before()
         self.assertEqual({path.name for path in self.state("").glob("*.json")},
                          {"s.shell.json", "recent.shell.json", "old.unverified.json"})
@@ -420,13 +422,24 @@ class Files(Repo):
             thread.join()
         state = json.loads(self.state("s.shell.json").read_text(encoding="utf-8"))
         self.assertEqual(len(state["open"]), 20)
-        self.assertEqual([p.name for p in self.state("").glob("*.lock")], [])
 
-    def test_a_lock_left_behind_is_taken_over(self):
+    def test_a_lock_file_left_behind_is_reused(self):
         self.state("").mkdir(parents=True)
-        self.state("s.shell.json.lock").touch()
-        with mock.patch.object(shellguard, "LOCK_SECONDS", 0.1):
-            self.assertTrue(self.run_command(self.WRITE))
+        lock = self.state("s.shell.json.lock")
+        lock.touch()
+        before = lock.stat()
+        self.assertTrue(self.run_command(self.WRITE))
+        self.assertTrue(os.path.samestat(before, lock.stat()))
+
+    @unittest.skipIf(os.name == "nt", "fcntl")
+    def test_a_folder_that_cannot_lock_is_still_guarded(self):
+        import fcntl
+
+        self.git("worktree", "add", "-q", "-b", "topic", str(self.root.parent / "w"))
+        with mock.patch.object(fcntl, "flock", side_effect=OSError(errno.ENOLCK, "No locks available")):
+            self.assertIn("agent/rule.txt", self.run_command(self.WRITE))
+            self.assertIn("agent/rule.txt", self.stop()["reason"])
+            self.assertNotIn("decision", self.stop(active=True))
 
     def test_background_commands_are_looked_at_later(self):
         for more, command in (({"run_in_background": True}, "sleep 1"), ({}, "sleep 1 &")):
@@ -490,6 +503,16 @@ class Evidence(Repo):
     def runs(self):
         import check
         return mock.patch.object(check, "run_tier", wraps=check.run_tier)
+
+    def test_first_shell_commit_is_compared_with_the_original_local_base(self):
+        command = json.dumps([sys.executable, str(KIT / "cli.py"), "tamper"])
+        self.write("agent/checks.toml", '[settings]\nbase_ref = "main"\n[[check]]\nname = "tamper"\n'
+                   f'tier = "fast"\nrun = {command}\n')
+        self.write("tests/test_add.py", "def test_add(): assert 1 + 1 == 2\n")
+        self.commit("original tests")
+        self.run_command("git rm -q tests/test_add.py && git commit -qm change")
+        self.run_command("git status", call="c2")  # must not move the remembered base
+        self.assertIn("test-file-deleted", self.stop()["reason"])
 
     def test_a_record_written_by_something_else_is_checked_again(self):
         self.assertEqual(self.stop(), {})
@@ -561,6 +584,18 @@ class Push(Repo):
         self.assertEqual(self.stop(), {})
         self.assertEqual(self.before("git push"), {})
 
+    def test_disabled_checks_hold_pushes_until_a_pass_is_recorded(self):
+        config = (self.root / "agent/checks.toml").read_text(encoding="utf-8")
+        self.write("agent/checks.toml", '[settings]\nbase_ref = "main"\n')
+        self.commit("no fast checks")
+        self.assertIn("no checks are enabled", self.stop()["systemMessage"])
+        self.assertIn("UNVERIFIED", self.refused("git push"))
+        self.assertIn("UNVERIFIED", self.refused("gh pr create", session="another"))
+        self.write("agent/checks.toml", config)
+        self.assertIn("UNVERIFIED", self.refused("git push"))
+        self.assertEqual(self.stop(), {})
+        self.assertEqual(self.before("git push"), {})
+
     def test_another_worktree(self):
         tree = self.root.parent / "w"
         self.git("worktree", "add", "-q", "-b", "topic", str(tree))
@@ -588,6 +623,57 @@ class ShellWork(Repo):
                 (self.tree / "bad").unlink()
                 self.assertEqual(self.stop(active=True), {})
 
+    def test_a_worktree_made_and_changed_by_one_command_is_checked(self):
+        self.git("worktree", "remove", "--force", str(self.tree))  # only the main one is known
+        self.assertEqual(self.run_command("git worktree add -q ../w topic", call="c1"), "")
+        self.assertEqual(self.stop(), {})  # nothing was done there yet
+        self.git("worktree", "remove", "--force", str(self.tree))
+        self.assertEqual(self.run_command("git worktree add -q ../w topic; touch ../w/bad", call="c2"), "")
+        self.assertIn(f"In the worktree {self.tree}", self.stop()["reason"])
+
+    def test_first_command_preserves_the_named_worktrees_own_base(self):
+        import fingerprint
+
+        path = self.tree / "agent/checks.toml"
+        path.write_text(path.read_text(encoding="utf-8").replace('"main"', '"topic"'), encoding="utf-8")
+        self.commit("local topic base", cwd=self.tree)
+        initial = self.git("rev-parse", "HEAD", cwd=self.tree)
+        self.run_command("cd ../w && echo edit >> src/a.py && git commit -qam changed")
+        self.assertIn(initial, fingerprint.comparison_bases(self.tree, "topic"))
+
+    def test_interrupted_command_still_checks_the_named_worktree(self):
+        self.before("cd ../w && touch bad")
+        (self.tree / "bad").touch()
+        self.assertIn(str(self.tree), self.stop()["reason"])
+
+    def test_background_write_after_the_command_or_the_turn_is_checked(self):
+        command = "cd ../w && touch bad"
+        self.before(command, run_in_background=True)
+        self.after(command, run_in_background=True)
+        self.assertEqual(self.stop(), {})  # the job is still running
+        (self.tree / "bad").touch()
+        self.assertIn(str(self.tree), self.stop()["reason"])
+        (self.tree / "bad").unlink()
+        self.assertEqual(self.stop(active=True), {})
+        self.assertEqual(self.stop(), {})
+        self.assertNotIn(str(self.tree), hook._read_workplaces("s"))
+
+    def test_shell_combines_rules_and_watches_a_named_worktree(self):
+        config = self.tree / "agent/checks.toml"
+        config.write_text(config.read_text(encoding="utf-8").replace(
+            '[settings]', '[settings]\nprotected_paths = ["review/"]\nacceptance_paths = ["tests/acceptance/**"]'),
+            encoding="utf-8")
+        self.commit("protect acceptance tests", cwd=self.tree)
+        self.assertTrue(self.refused("touch agent/rule.txt", cwd=self.tree))
+        self.assertTrue(self.refused("cd ../w && touch review/new"))
+        self.assertTrue(self.refused("touch ../w/tests/acceptance/test_login.py"))
+        self.assertEqual(self.run_command("mkdir review && touch review/new"), "")
+        self.before("cd ../w && python3 generate.py", call="c2")
+        (self.tree / "tests/acceptance").mkdir(parents=True)
+        (self.tree / "tests/acceptance/test_login.py").touch()
+        self.assertIn("tests/acceptance/test_login.py", self.told(self.after(call="c2")))
+        self.assertIn("tests/acceptance/test_login.py", self.stop()["reason"])
+
     def test_a_harness_in_a_subfolder(self):
         self.write("sub/agent/x", "")
         self.write("sub/src", "one")
@@ -599,6 +685,11 @@ class ShellWork(Repo):
         (self.tree / "bad").touch()  # someone else's
         self.run_command(f"cat {self.tree}/src/a.py; cd ../w && git status")
         self.assertEqual(self.stop(), {})
+
+    def test_creating_ignored_state_is_not_work(self):
+        before = shellguard.tree_state(self.tree)
+        (self.tree / ".agent-state").mkdir()
+        self.assertEqual(shellguard.tree_state(self.tree), before)
 
     def test_work_where_the_agent_was(self):
         self.run_command("touch bad", cwd=self.tree)

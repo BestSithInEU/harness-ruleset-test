@@ -410,7 +410,7 @@ class _Reader:
                 item.kind = "function"      # within another function
                 continue
             end = item.end
-            if item.kind == "function" and re.match(r"test\w", item.name) and self._assertions(*item.body):
+            if item.kind == "function" and item.body and re.match(r"test\w", item.name) and self._assertions(*item.body):
                 item.kind = "test"
                 tests.append(item)
         starts = sorted(item.start for item in (*tests, *functions, *suites))

@@ -78,7 +78,7 @@ class FakeGitHub:
         return None
 
 
-def review(login="Boss", state="APPROVED", commit=HEAD):
+def review(login: str | None = "Boss", state="APPROVED", commit=HEAD):
     return {"user": login and {"login": login}, "state": state, "commit_id": commit}
 
 
@@ -100,7 +100,7 @@ class ApprovalTests(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(failure if isinstance(failure, bytes) else json.dumps(reply).encode())
 
-            def log_message(self, *args):
+            def log_message(self, format, *args):
                 pass
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)

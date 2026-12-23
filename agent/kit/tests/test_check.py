@@ -58,6 +58,35 @@ class RunTierTests(unittest.TestCase):
         })
         self.assertEqual(evidence.load_latest(self.root, "fast"), record)
 
+    def test_proof_verdict_survives_a_successful_check(self):
+        for verdict in ("weak proof: could not load", "nothing to prove: no tests", "proved: failed on base"):
+            with self.subTest(verdict):
+                record = self.run_checks(entry("prove", f"print('runner noise'); print({verdict!r})"))
+                self.assertEqual(record["results"][0]["proof"], verdict)
+                self.assertIn(verdict, check.summary(record))
+                report = evidence.render_markdown(self.root)
+                self.assertIn(verdict, report)
+                self.assertNotIn("runner noise", report)
+                self.assertEqual(verdict in report.split("### Not verified")[1], not verdict.startswith("proved:"))
+
+    def test_inconclusive_proof_is_an_error(self):
+        record = self.run_checks(entry("prove", "print('no tests ran'); raise SystemExit(3)"))
+        self.assertEqual(record["overall"], "fail")
+        self.assertEqual(self.statuses(), {"prove": "error"})
+        self.assertIn("no tests ran", check.summary(record))
+
+    @unittest.skipIf(os.name == "nt", "symbolic links need a privilege on Windows")
+    def test_linked_directory_selects_its_descendant_checks(self):
+        root = make_repo(self, entry("linked", FAIL, paths=["packages/shared/**/*.py"]))
+        write(root, "lib/mod.py", "x = 1")
+        (root / "packages").mkdir()
+        (root / "packages/shared").symlink_to("../lib")
+        git(root, "add", "-A")
+        git(root, "commit", "-q", "-m", "link")
+        self.assertEqual(check.run_tier(root, "fast")["results"][0]["status"], "skip")
+        write(root, "lib/mod.py", "x = 2")
+        self.assertEqual(check.run_tier(root, "fast")["results"][0]["status"], "fail")
+
     def test_failure_does_not_stop_later_checks(self):
         record = self.run_checks(entry("bad", FAIL), entry("ok"))
         self.assertEqual(self.statuses(), {"bad": "fail", "ok": "pass"})

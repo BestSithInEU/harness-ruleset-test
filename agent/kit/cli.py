@@ -55,8 +55,9 @@ def _exit_on_signals() -> None:
 
 def main(argv: list[str]) -> int:
     for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
-            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8", errors="backslashreplace")
 
     if sys.version_info < (3, 11):
         print(f"error: Python 3.11 or later is needed, this is {sys.version.split()[0]}", file=sys.stderr)

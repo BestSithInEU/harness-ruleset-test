@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -72,7 +73,8 @@ def load_latest(root: Path, tier: str) -> dict[str, Any] | None:
         and isinstance(record.get("tree"), str)
         and isinstance(record.get("overall"), str)
         and isinstance(record.get("results"), list)
-        and all(isinstance(r, dict) and "name" in r and "status" in r for r in record["results"])
+        and all(isinstance(r, dict) and "name" in r and "status" in r and isinstance(r.get("proof", ""), str)
+                for r in record["results"])
     )
     return record if usable else None
 
@@ -97,6 +99,31 @@ def local_base(record: dict[str, Any]) -> str:
             "commit known here to be good. A branch on a server, such as origin/main, is a firmer base")
 
 
+def valid_through(root: Path, settings: registry.Settings) -> str | None:
+    """Last local day before any approval or document review can change status."""
+    import tamper
+
+    today = date.today()
+    entries, _ = tamper.load_allowances(root, today)
+    deadlines = [entry["expires"] for entry in entries if "expires" in entry]
+    if settings.required_docs and settings.docs_max_age_days:
+        import docs
+
+        deadline = docs.next_deadline(root, settings, today)
+        if deadline:
+            deadlines.append(deadline)
+    return min(deadlines).isoformat() if deadlines else None
+
+
+def expired(deadline: str | None) -> bool:
+    if deadline is None:
+        return False
+    try:
+        return date.today() > date.fromisoformat(deadline)
+    except (ValueError, TypeError):
+        return True
+
+
 def freshness(root: Path, record: dict[str, Any] | None) -> str:
     """ "fresh", "stale" or "missing"."""
     if record is None:
@@ -107,7 +134,7 @@ def freshness(root: Path, record: dict[str, Any] | None) -> str:
 def _freshness(root: Path, record: dict[str, Any] | None, tree: str) -> str:
     if record is None:
         return "missing"
-    if record["tree"] != tree:
+    if record["tree"] != tree or expired(record.get("valid_through")):
         return "stale"
     # `tamper` and path filters compare with these. To have compared with more is fine.
     base_ref = registry.load(root).settings.base_ref
@@ -153,7 +180,10 @@ def _render(root: Path, collected: dict[str, tuple[dict[str, Any] | None, str]])
             + (f" (HEAD is now {head or 'none'})" if commit != head else ""),
             f"- Started: {record.get('started', 'unknown')}",
         ]
-        if mark:
+        if expired(record.get("valid_through")):
+            gaps.append(f"{tier} tier: STALE, an allowance or document review was valid through "
+                        f"{record['valid_through']}. Run the tier again")
+        elif mark:
             gaps.append(f"{tier} tier: STALE, the code or the commit it is compared with changed after this run")
         if record["overall"] != "pass":
             gaps.append(f"{tier} tier: overall is {record['overall']}")
@@ -166,6 +196,11 @@ def _render(root: Path, collected: dict[str, tuple[dict[str, Any] | None, str]])
             ran += status != "skip"
             optional = "" if r.get("blocking", True) else " (non-blocking)"
             lines.append(f"- `{r['name']}`: {mark}{status}{optional}")
+            if r.get("proof"):
+                proof = one_line(r["proof"], code=True)
+                lines[-1] += f" — `{proof}`"
+                if not proof.startswith("proved:"):
+                    gaps.append(f"{tier} tier: {mark}`{proof}`")
             if status != "pass":
                 reason = f" - {r.get('output_tail')}" if status == "skip" else ""
                 gaps.append(f"{tier} tier: `{r['name']}`: {status}{optional}{reason}")
@@ -204,7 +239,10 @@ def _render(root: Path, collected: dict[str, tuple[dict[str, Any] | None, str]])
         if missing:
             gaps.append("these tests are not on disk, because this is a sparse checkout: "
                         f"{_some(missing)}")
-    bases = [base for record, state in collected.values() if record and state == "fresh"
+    # Even after expiry, the old comparison can be the only record of the
+    # tests an approval covered (the local base may have advanced on a pass).
+    bases = [base for record, state in collected.values()
+             if record and (state == "fresh" or expired(record.get("valid_through")))
              for base in record.get("bases") or []]
     gaps += _review_notes(root, list(dict.fromkeys(bases)))
     lines += ["### Not verified", ""]
@@ -218,11 +256,11 @@ def _some(paths: list[str]) -> str:
 
 
 def _review_notes(root: Path, bases: list[str]) -> list[str]:
-    """Changes that pass `tamper` but that a reviewer has to judge."""
+    """Changes that fail `tamper` or need a reviewer."""
     try:
         import tamper
 
-        notes = tamper.review_notes(root, bases)
+        notes = tamper.review_notes(root, bases, date.today())
     except (HarnessError, OSError, ImportError) as exc:
         return [f"changes to tests and test settings could not be listed: {exc}"]
     more = [f"... and {len(notes) - MAX_NOTES} more, see `tamper --json`"] if len(notes) > MAX_NOTES else []

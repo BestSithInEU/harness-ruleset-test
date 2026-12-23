@@ -103,7 +103,7 @@ class FakeModules(TempRepo):
         current = (self.fingerprint.tree_hash(), self.base)
         return "fresh" if (item["tree"], item.get("bases")) == current else "stale"
 
-    def stop(self, active=False, session="s1", agent="claude", **extra):
+    def stop(self, active: bool | None = False, session="s1", agent="claude", **extra):
         payload = {"session_id": session, "cwd": str(self.root),
                    "hook_event_name": "Stop", "stop_hook_active": active, **extra}
         payload = {key: value for key, value in payload.items() if value is not None}
@@ -200,6 +200,14 @@ class Stop(FakeModules):
         self.assertIn("Nothing has changed", self.stop()[0]["systemMessage"])
         self.base = ["b2"]
         self.assertNotIn("Nothing has changed", self.stop()[0]["systemMessage"])
+
+    def test_release_preserves_a_date_limit_on_the_checks(self):
+        self.settings.max_hook_rounds = 0
+        self.check.run_tier.return_value = {**record("fail", result("docs")), "valid_through": "2026-01-02"}
+        self.stop()
+        released = hook._read_released(self.root)
+        assert released is not None
+        self.assertEqual(released["valid_through"], "2026-01-02")
 
     def test_fresh_pass_wins_over_a_released_tree(self):
         self.settings.max_hook_rounds = 0
@@ -782,6 +790,23 @@ class Worktrees(TempRepo):
             self.assertEqual(self.edit(tree / "src/x"), "")
         self.assertEqual(self.edit(self.root.parent / "elsewhere/agent/x"), "")
 
+    def test_edit_combines_starting_and_destination_rules_only_for_that_tree(self):
+        (self.sibling / "agent/checks.toml").write_text(
+            '[settings]\nprotected_paths = ["review/"]\nacceptance_paths = ["tests/acceptance/**"]\n',
+            encoding="utf-8")
+        for path in ("agent/rule", "review/new", "tests/acceptance/test_login.py"):
+            self.assertIn("deny", self.edit(self.sibling / path))
+            self.assertIn("deny", self.edit(path, cwd=self.sibling))
+        self.assertEqual(self.edit("review/new"), "")
+        self.assertEqual(self.edit(self.inner / "tests/acceptance/test_login.py"), "")
+
+    def test_a_worktree_without_the_harness_keeps_only_the_starting_rules(self):
+        (self.root / "agent/checks.toml").write_text('[settings]\nprotected_paths = ["agent/"]\n', encoding="utf-8")
+        shutil.rmtree(self.sibling / "agent")
+        for name in ("src/x", "mise.toml"):
+            self.assertEqual(self.edit(self.sibling / name), "")
+        self.assertIn("deny", self.edit(self.sibling / "agent/x"))
+
 
 class PretoolRemembersTheBase(TempRepo):
     def edit(self):
@@ -819,7 +844,8 @@ class SessionStart(FakeModules):
         tasks.mkdir(parents=True)
         for age, name in ((100, "z-old.md"), (0, "a-new.md")):
             (tasks / name).write_text("x", encoding="utf-8")
-            os.utime(tasks / name, (1_700_000_000 - age,) * 2)
+            when = 1_700_000_000 - age
+            os.utime(tasks / name, (when, when))
         self.assertIn(".agent-state/tasks/a-new.md", self.context())
         long = tasks / ("n" * 240)
         long.write_text("x", encoding="utf-8")

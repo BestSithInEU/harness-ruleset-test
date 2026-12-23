@@ -24,8 +24,8 @@ All of it on Linux, in December 2026, in scratch repositories.
   command was run later with TypeScript 7.0.2 and 5.9.3: type errors fail, also behind a
   tsconfig that only lists references, and a config that selects no files fails.
 - **.NET preset** (SDK 10.0.116): restore, build, format and pack passed on a library.
-  NuGet was blocked, so `dotnet test` ran only without tests (it exits 0 then), and
-  `dotnet stryker` was not run. The present `build` command was run with SDK 10.0.405.
+  NuGet was blocked, so `dotnet test` ran only without tests (it exits 0 then); later it ran
+  with xUnit on .NET 10, passing and failing. `dotnet stryker` was not run. The present `build` command was run with SDK 10.0.405.
 - **`metrics`:** with canned data and a stand-in for `gh`, and once on the repository below.
 - **GitHub:** a private test repository with a small Python project and the Python preset,
   set up as [setup.md](setup.md) says. `check-full` passed on a push and on a good pull
@@ -38,6 +38,24 @@ All of it on Linux, in December 2026, in scratch repositories.
   token, against three public pull requests, where it named the same files as GitHub. Public
   data also showed that runs of `pull_request_target` belong to the head commit of the pull
   request. Both workflows pass actionlint 1.7.12.
+- **Ruleset and `harness-guard` on GitHub:** a public repository with a small Python project,
+  December 2026. A push to `main` was refused, also for the administrator. A normal change passed
+  both checks and waited for a review; with one it could be merged. A deleted test failed
+  `check-full`. A change to `agent/checks.toml`, and one that made `harness-guard.yml` always
+  pass, failed `harness-guard`. After an approval and a re-run it passed, and named the commit. A
+  later push dismissed the approval and failed again.
+  - **A second workflow with a job of the same name:** with the review rule off, GitHub still
+    refused the merge, because one of the two had failed. When that workflow also deleted the
+    failed run (`actions: write`), the pull request could have been merged. With the review rule
+    on it stayed blocked.
+  - **A GitHub App with "Contents" and "Pull requests" only:** GitHub refused its push of a
+    workflow, its push to `main`, a change of the ruleset, a merge past the checks and an approval
+    of its own pull request. It could rebase onto a `main` with new workflows.
+  - **`ruleset-solo.json`:** the administrator merged past the review through a pull request, and
+    could not push to `main`. The App could not merge.
+  - **`harness-rerun.yml`:** a review started `harness-guard` again within half a minute.
+    It turned green after an approval and red after that was dismissed, with nobody pressing a
+    button; a plain comment left it red.
 - **`prove`:** with cargo, pytest and Vitest on tiny projects.
 - **`tamper` on real code:** each ordinary commit that touched tests or settings was compared
   with its parent: 2,146 commits of click, httpx, black, hono, excalidraw, ripgrep,
@@ -103,10 +121,6 @@ showed that uv cannot write its cache there and that `--no-cache` solves it.
   missing command is probably reported as `fail`, not `error`. The same goes for the search
   for Git's bash, the error for a pipe without it, and stopping a check, which there is
   `taskkill /F` at once, without a request to end.
-- `ruleset.json`, `ruleset-solo.json` and `harness-guard.yml` have never been active, see
-  [setup.md](setup.md#what-is-unverified). `ruleset.json` fits GitHub's published schema, and
-  its `integration_id` was looked up in the public API. `actor_id` 5 (administrators) is the
-  number in common use; GitHub's documentation does not list it.
 - The Rust and C# patterns in `tamper` rest on unit tests and on reading real repositories.
 - `metrics` on a repository of real size. The default agent logins are guesses.
 - The numbers in `trust.toml` are guesses.
@@ -126,13 +140,18 @@ showed that uv cannot write its cache there and that `--no-cache` solves it.
   full one. Run both tiers.
 - A record also holds the commits it compared with, as `tamper` and path filters do, so a
   pass from before a rebase says nothing about the new comparison.
+- `valid_through` is the last local day before a dated test allowance or a required
+  document's review status can change. The tier records the earliest such deadline before
+  running any checks. The stop hook preserves this date when it releases unverified work.
 - The tree is hashed before the changed files are listed. An edit in between is then
   either listed or makes the run `unverified`.
 - Submodules and links are hashed by content, also files behind a link to a folder. Beyond
   10,000 files or 500 MB, or with an unreadable file, those are compared by name, size, mtime
   and ctime, up to 100,000 files; 50,000 took 1.3 seconds per hash. Files put into the folder
   of a submodule that was never fetched are hashed and count as changed, though git does not
-  mention them. File mode is not part of the hash, and a file missing from disk is left out.
+  mention them. On POSIX the hash includes the owner's execute bit, as in git, of regular files and file
+  targets of symlinks. A file missing from disk is left out. A changed directory link also
+  contributes a trailing-slash entry so checks for files below the link run.
 - Digests are kept in `.agent-state/evidence/digests.json` by path, size, mtime, ctime, inode
   and device. Any program can set the mtime back, but not the ctime. Nothing is stored for a
   file changed less than a minute before it was read, or longer where Linux keeps written pages
@@ -215,6 +234,14 @@ showed that uv cannot write its cache there and that `--no-cache` solves it.
   drops the output of the command.
 - Each worktree that was edited has its own file in `.agent-state/hook/<session>.places/`,
   so that hooks that run side by side cannot lose one.
+- Before shell commands, the hook remembers the local base and checks the protected paths
+  of the starting checkout and each named worktree. Stop checks snapshots for interrupted
+  commands and background jobs. A background job can keep running after a turn ends, so
+  its worktree stays under observation for the session.
+- An operating system lock serializes updates to each shell session. Where files cannot be locked, as
+  on some network folders, the guard goes on without: commands side by side may lose notes. The lock file stays
+  in place so waiting processes keep using the same file. Closing the handle or exiting
+  releases ownership.
 - A worktree whose checks did not run because another one used up the time is not recorded
   as released: it is checked at the next stop.
 - Claude's deny rules name the parts of `.claude/` one by one, because a rule for all of
@@ -284,15 +311,19 @@ showed that uv cannot write its cache there and that `--no-cache` solves it.
 - The last decision of each approver counts. A comment changes nothing, and a request for
   changes blocks until that person approves or it is dismissed.
 - `pull_request_review` would run it after an approval, but in the pull request's own version.
-  Hence the "Re-run failed jobs" by hand.
+  So `harness-review.yml` runs there without any permission, and only its end starts
+  `harness-rerun.yml`, which `workflow_run` takes from the default branch. That one may start
+  runs, looks at nothing of the pull request, and decides nothing.
 - Without `approvers`, only changes to protected files fail.
 - In the merge queue it looks at the pull request that the queue's branch is named after. Each
   one before it has a run of its own.
 
 **`prove`**
 
-- The first run, with the change, is in the same copy. Otherwise missing dependencies would
-  look like tests that fail without the change.
+- Two temporary checkouts each run the current setup command. Build products, test
+  caches and other files created by one run stay out of the other checkout.
+- Empty collection and unexplained failures are inconclusive. A passing check records
+  its verdict so that weak proof and cases with nothing to prove stay visible in evidence.
 
 **Setup**
 
@@ -361,9 +392,9 @@ showed that uv cannot write its cache there and that `--no-cache` solves it.
   in the first one after it had passed.
 - A check that writes into a folder behind a link makes the tree unstable. List the link in
   `settings.fingerprint_exclude`.
-- The kit's tests take over four minutes one after the other. `agent/kit/run_tests.py` runs
-  the files side by side, in about a minute on a busy 16-core machine. The default registry runs
-  them only when `agent/` changes, within a 120 second budget.
+- The kit's tests take over four minutes one after the other, and one to two with
+  `agent/kit/run_tests.py`, which runs the files side by side. So the default registry has them
+  in the full tier, and only when `agent/` changes. The presets do not run them.
 - `ruleset.json` needs an approval from someone other than the last person to push. For one
   person there is `ruleset-solo.json`.
 

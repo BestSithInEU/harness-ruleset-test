@@ -67,6 +67,59 @@ class WorktreeTests(Command):
         self.assertEqual(self.run_in(self.root, worktree, "new", "x"), 3)
         self.assertIn("not gitignored", self.out)
 
+    def test_setup_only_copies_files_ignored_in_the_destination(self):
+        git(self.root, "branch", "older")
+        write(self.root, ".gitignore", (self.root / ".gitignore").read_text() + ".env.local\n")
+        write(self.root, ".worktreeinclude", ".env\n.env.local\n")
+        write(self.root, ".env.local", "KEY=private")
+        git(self.root, "commit", "-qam", "add a local file")
+        self.assertEqual(self.run_in(self.root, worktree, "new", "older"), 0, self.out)
+        path = self.root / ".claude/worktrees/older"
+        self.assertFalse((path / ".env.local").exists())
+        self.assertIn("not gitignored in this worktree: .env.local", self.out)
+        self.assertEqual((path / ".env").read_text(), "KEY=1")
+        self.assertEqual(git(path, "status", "--porcelain"), "")
+
+    @unittest.skipIf(os.name == "nt", "symbolic links need a privilege on Windows")
+    def test_setup_skips_only_the_file_behind_a_link(self):
+        write(self.root, ".gitignore", (self.root / ".gitignore").read_text() + "*.local\n")
+        write(self.root, ".worktreeinclude", ".env\nconf/a.local\n")
+        write(self.root, "real/keep")
+        (self.root / "conf").symlink_to("real")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-qm", "conf is a link")
+        git(self.root, "branch", "older")
+        (self.root / "conf").unlink()
+        write(self.root, "conf/keep")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-qm", "conf is a folder")
+        write(self.root, "conf/a.local")
+        self.assertEqual(self.run_in(self.root, worktree, "new", "older"), 0, self.out)
+        path = self.root / ".claude/worktrees/older"
+        self.assertEqual((path / ".env").read_text(), "KEY=1")
+        self.assertTrue((path / "ignored-by-setup").exists())
+        self.assertFalse((path / "real/a.local").exists())
+        self.assertIn("beyond a symbolic link", self.out)
+
+    def test_setup_leaves_a_deleted_tracked_file_alone(self):
+        self.assertEqual(self.run_in(self.root, worktree, "new", "feat/a"), 0)
+        local = write(self.path, ".env", "example")
+        git(self.path, "add", "-f", ".env")
+        git(self.path, "commit", "-qm", "tracked example")
+        local.unlink()
+        self.assertEqual(self.run_in(self.path, worktree, "setup"), 0, self.out)
+        self.assertFalse(local.exists())
+        self.assertIn("tracked or not gitignored in this worktree: .env", self.out)
+
+    def test_setup_command_can_be_overridden_or_empty(self):
+        git(self.root, "worktree", "add", "-q", "-b", "feat/a", str(self.path))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(worktree.setup(self.path, setup_command=""), 0)
+            self.assertEqual(worktree.setup(self.path, setup_command="echo override > other"), 0)
+        self.assertFalse((self.path / "ignored-by-setup").exists())
+        self.assertEqual((self.path / "other").read_text().strip(), "override")
+        self.assertEqual((self.path / ".env").read_text(), "KEY=1")
+
     def test_failed_setup_is_reported(self):
         text = (self.root / "agent/checks.toml").read_text(encoding="utf-8")
         write(self.root, "agent/checks.toml", text.replace("echo done > ignored-by-setup", "exit 4"))
@@ -116,6 +169,72 @@ class WorktreeTests(Command):
         git(self.root, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
         self.assertEqual(self.run_in(self.root, worktree, "new", "feat/a"), 0)
         self.assertEqual(git(self.path, "rev-parse", "HEAD"), team)
+        self.assertIn("could not ask origin", self.out)
+
+    def test_deleted_remote_branch_does_not_override_the_base(self):
+        server = self.root.parent / "server"
+        git(self.root, "clone", "-q", "--bare", str(self.root), str(server))
+        git(self.root, "remote", "add", "origin", str(server))
+        git(server, "branch", "feat/a")
+        git(self.root, "fetch", "-q", "origin")
+        stale = git(self.root, "rev-parse", "origin/feat/a")
+        git(server, "branch", "-D", "feat/a")
+        git(self.root, "commit", "-q", "--allow-empty", "-m", "advance main")
+        self.assertEqual(self.run_in(self.root, worktree, "new", "feat/a"), 0, self.out)
+        self.assertEqual(git(self.path, "rev-parse", "HEAD"), git(self.root, "rev-parse", "main"))
+        self.assertNotIn("exists as origin/feat/a", self.out)
+        self.assertEqual(git(self.root, "rev-parse", "origin/feat/a"), stale)
+
+    def test_remove_checks_both_lists_of_local_files(self):
+        write(self.root, ".worktreeinclude", "secret\n")
+        self.assertEqual(self.run_in(self.root, worktree, "new", "feat/a"), 0)
+        write(self.path, ".worktreeinclude", "local.json\n")
+        write(self.path, ".gitignore", (self.path / ".gitignore").read_text() + "local.json\n")
+        git(self.path, "commit", "-qam", "different local files")
+        local = write(self.path, "local.json", "unique")
+        secret = write(self.path, "secret", "changed")
+        self.assertEqual(git(self.path, "status", "--porcelain"), "")
+        self.assertEqual(self.run_in(self.root, worktree, "remove", "feat/a"), 3)
+        self.assertIn("local.json", self.out)
+        self.assertIn("secret", self.out)
+        self.assertEqual(local.read_text(), "unique")
+        self.assertEqual(secret.read_text(), "changed")
+        write(self.root, "local.json", "unique")
+        write(self.root, "secret", "changed")
+        self.assertEqual(self.run_in(self.root, worktree, "remove", "feat/a"), 0, self.out)
+
+    @unittest.skipIf(os.name == "nt", "symbolic links need a privilege on Windows")
+    def test_remove_compares_local_link_targets_including_broken_links(self):
+        self.assertEqual(self.run_in(self.root, worktree, "new", "feat/a"), 0)
+        link = self.path / ".env"
+        link.unlink()
+        link.symlink_to("missing")
+        main = self.root / ".env"
+        main.unlink()
+        main.symlink_to("different")
+        self.assertEqual(self.run_in(self.root, worktree, "remove", "feat/a"), 3)
+        self.assertIn(".env", self.out)
+        self.assertEqual(os.readlink(link), "missing")
+        main.unlink()
+        main.symlink_to("missing")
+        self.assertEqual(self.run_in(self.root, worktree, "remove", "feat/a"), 0, self.out)
+
+    @unittest.skipIf(os.name == "nt", "symbolic links need a privilege on Windows")
+    def test_remove_accepts_a_link_to_the_file_in_the_main_folder(self):
+        self.assertEqual(self.run_in(self.root, worktree, "new", "feat/a"), 0)
+        (self.path / ".env").unlink()
+        (self.path / ".env").symlink_to(self.root / ".env")
+        self.assertEqual(self.run_in(self.root, worktree, "remove", "feat/a"), 0, self.out)
+        self.assertEqual((self.root / ".env").read_text(), "KEY=1")
+
+    def test_remove_ignores_a_virtual_environment_called_env(self):
+        write(self.root, ".worktreeinclude", "secret\n")
+        git(self.root, "commit", "-qam", "do not list .env")
+        self.assertEqual(self.run_in(self.root, worktree, "new", "feat/a"), 0)
+        write(self.path, ".env/notes", "mine")
+        self.assertEqual(self.run_in(self.root, worktree, "remove", "feat/a"), 3)
+        write(self.path, ".env/pyvenv.cfg")
+        self.assertEqual(self.run_in(self.root, worktree, "remove", "feat/a"), 0, self.out)
 
     def test_remove_keeps_what_would_be_lost(self):
         def refused(text):

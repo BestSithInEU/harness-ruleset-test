@@ -16,6 +16,9 @@ import json
 import os
 import re
 import shutil
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -73,7 +76,7 @@ def shipped_files(root: Path) -> dict[str, str]:
 
 def write_manifest(root: Path, version: str) -> None:
     data = {"version": version, "files": shipped_files(root)}
-    (root / MANIFEST).write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
+    _write_text(root / MANIFEST, json.dumps(data, indent=1) + "\n")
 
 
 def _hash(path: Path) -> str | None:
@@ -171,12 +174,20 @@ def make_plan(root: Path, new: Manifest, old: Manifest | None, force: bool) -> P
     return plan
 
 
+def _same_backup(original: Path, saved: Path) -> bool:
+    """A backup must preserve the exact link text or file bytes."""
+    if original.is_symlink() or saved.is_symlink():
+        return original.is_symlink() and saved.is_symlink() and os.readlink(original) == os.readlink(saved)
+    return original.is_file() and saved.is_file() and original.read_bytes() == saved.read_bytes()
+
+
 def _backup(root: Path, version: str, name: str) -> str:
     """Where to keep the project's version. An earlier copy with other content stays."""
     number = 1
     while True:
         folder = f"{ASIDE}/{version}/replaced{f'-{number}' if number > 1 else ''}"
-        if _hash(root / folder / name) in (None, _hash(root / name)):
+        saved = root / folder / name
+        if not os.path.lexists(saved) or _same_backup(root / name, saved):
             return folder
         number += 1
 
@@ -193,10 +204,12 @@ def apply(root: Path, plan: Plan, new: Manifest) -> None:
     aside = root / ASIDE / new.version
     try:
         aside.mkdir(parents=True, exist_ok=True)
-        (root / RUNNING).write_text(new.version, encoding="utf-8")
+        _write_text(root / RUNNING, new.version)
         for name, folder in plan.replaced.items():
-            if (root / name).is_file():
-                _copy(root / name, root / folder / name)
+            original, saved = root / name, root / folder / name
+            _copy(original, saved, follow_symlinks=False)
+            if not _same_backup(original, saved):
+                raise OSError(f"could not verify backup of {name} in {folder}")
         for target, source in plan.write.items():
             _copy(SOURCE / source, root / target)
         for target, source in plan.merge.items():
@@ -206,7 +219,7 @@ def apply(root: Path, plan: Plan, new: Manifest) -> None:
             (root / name).unlink()
         waiting = {name: _hash(root / name) for name in sorted(plan.merge)}
         if waiting:
-            (root / PENDING).write_text(json.dumps(waiting, indent=1) + "\n", encoding="utf-8")
+            _write_text(root / PENDING, json.dumps(waiting, indent=1) + "\n")
         else:
             (root / PENDING).unlink(missing_ok=True)
         _copy(SOURCE / MANIFEST, root / MANIFEST)  # last: until then, this version is not in place
@@ -215,15 +228,25 @@ def apply(root: Path, plan: Plan, new: Manifest) -> None:
         raise HarnessError(f"stopped half-way: {exc}. Correct that and run the same command again") from exc
 
 
-def _copy(source: Path, target: Path) -> None:
-    """In one step, so that a file is never half-written. Replaces a link itself."""
+@contextmanager
+def _replacement(target: Path) -> Iterator[Path]:
+    """Stage beside the target so a failed write leaves the previous file intact."""
     target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_name(f"{target.name}.{os.getpid()}.tmp")
-    try:
-        shutil.copy(source, temporary)
+    with tempfile.TemporaryDirectory(dir=target.parent) as folder:
+        temporary = Path(folder) / target.name
+        yield temporary
         os.replace(temporary, target)
-    finally:
-        temporary.unlink(missing_ok=True)
+
+
+def _write_text(target: Path, text: str) -> None:
+    with _replacement(target) as temporary:
+        if temporary.write_text(text, encoding="utf-8") != len(text):
+            raise OSError(f"short write to {target}")
+
+
+def _copy(source: Path, target: Path, *, follow_symlinks: bool = True) -> None:
+    with _replacement(target) as temporary:
+        shutil.copy(source, temporary, follow_symlinks=follow_symlinks)
 
 
 def _uncommitted(root: Path) -> bool:
@@ -249,6 +272,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--release", metavar="VERSION", help="for maintainers: write agent/manifest.json")
     args = parser.parse_args(argv)
     root = repo_root()
+    fingerprint.require_materialized(root, "upgrade")
     if args.release:
         if not _VERSION.fullmatch(args.release):
             raise HarnessError("a version looks like 1.2.0")

@@ -20,6 +20,8 @@ from test_fingerprint import make_repo, write  # noqa: E402
 
 TLA = KIT.parent / "packs" / "tla"
 spec = importlib.util.spec_from_file_location("tlc", TLA / "tlc.py")
+if spec is None or spec.loader is None:
+    raise ImportError(f"Cannot load {TLA / 'tlc.py'}")
 tlc = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tlc)
 
@@ -70,7 +72,7 @@ class TlcTests(unittest.TestCase):
         write(self.root, "specs/a/MCA.tla")
         write(self.root, f"specs/a/{name}", config)
 
-    def run_main(self, output=GOOD, code=0, java="/bin/java"):
+    def run_main(self, output=GOOD, code=0, java: str | None = "/bin/java"):
         done = subprocess.CompletedProcess([], code, output)
         with mock.patch.object(tlc.subprocess, "run", return_value=done) as self.ran, \
                 mock.patch.object(tlc.shutil, "which", return_value=java), \

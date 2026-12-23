@@ -13,8 +13,8 @@ import runnersettings  # noqa: E402
 FILES = ["tests/test_a.py", "tests/unit/test_b.py", "tests/slow/test_c.py", "src/a.test.ts", "src/deep/b.spec.tsx", "e2e/c.spec.ts"]
 
 
-def judge(versions, files=FILES, root=Path("nowhere")):
-    return runnersettings.deselecting(versions, files, root)
+def judge(versions, files=FILES, root=Path("nowhere"), moves=()):
+    return runnersettings.deselecting(versions, files, root, moves)
 
 
 def pytest_ini(options):
@@ -110,6 +110,80 @@ class Judge(unittest.TestCase):
         self.assertIn("pyproject.toml", judge({"pytest.ini": (None, None), "pyproject.toml": ("", new)}, files))
         options = vitest("exclude: ['src/deep/**']")
         self.assertEqual(judge({"vite.config.ts": (options, vitest("")), "vitest.config.ts": (None, options)}), {})
+
+    def test_pytest_compares_collected_names_including_methods(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = "test_orders.py"
+            (root / path).write_text("def testSales(): pass\ndef test_order(): pass\n"
+                                     "class TestOrders:\n    async def testOrder(self): pass\n", encoding="utf-8")
+            for options, dropped in (("python_functions = test_* testO*", "testSales"),
+                                     ("python_functions = test_* testS*", "TestOrders::testOrder"),
+                                     ("python_classes = Test_*", "TestOrders::testOrder")):
+                with self.subTest(options=options):
+                    result = judge({"pytest.ini": (None, pytest_ini(options))}, [path], root)
+                    self.assertIn(f"{path}::{dropped}", result["pytest.ini"])
+                    self.assertEqual(judge({"pytest.ini": (pytest_ini(options), None)}, [path], root), {})
+            for patterns in ("test_* test[A-Z]*", "test* check_*", "test should_*"):
+                after = pytest_ini(f"python_functions = {patterns}")
+                self.assertEqual(judge({"pytest.ini": (None, after)}, [path], root), {})
+
+    def test_pytest_ignores_new_names_and_names_it_did_not_collect(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = "test_orders.py"
+            versions: runnersettings.Versions = {"pytest.ini": (None, pytest_ini("python_functions = test_*"))}
+            old = (b"def test_order():\n    def testInner(): pass\n"
+                   b"@pytest.fixture()\ndef testFixture(): pass\n"
+                   b"class Helper:\n    def testHelper(self): pass\n"
+                   b"class TestUnittest(unittest.TestCase):\n    def testCase(self): pass\n")
+            (root / path).write_bytes(old)
+            self.assertEqual(judge(versions, [path], root), {})
+            (root / path).write_bytes(old + b"def testNew(): pass\n")
+            self.assertEqual(runnersettings.deselecting(versions, [path], root, old_files={path: old}), {})
+            self.assertIn("testNew", judge(versions, [path], root)["pytest.ini"])
+
+    def test_a_move_compares_original_and_destination_in_the_config_folder(self):
+        for config, old, new, before, excluded, included in (
+            ("web/pytest.ini", "web/tests/test_a.py", "web/slow/test_a.py", pytest_ini("testpaths = tests"),
+             pytest_ini("testpaths = tests unit"), pytest_ini("testpaths = slow")),
+            ("web/vite.config.ts", "web/tests/a.test.ts", "web/slow/a.test.ts", vitest("include: ['tests/**']"),
+             vitest("include: ['tests/**', 'unit/**']"), vitest("include: ['slow/**']")),
+        ):
+            with self.subTest(config=config):
+                moves = [(old, new)]
+                result = judge({config: (before, excluded)}, [], moves=moves)
+                self.assertIn(new.removeprefix("web/"), result[config])
+                self.assertEqual(judge({config: (before, included)}, [], moves=moves), {})
+                # A test outside the original selection did not lose coverage.
+                self.assertEqual(judge({config: (included, excluded)}, [], moves=moves), {})
+
+    def test_unchanged_settings_only_apply_within_their_project(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "web").mkdir()
+            config = "web/pytest.ini"
+            (root / config).write_text(pytest_ini("testpaths = tests"), encoding="utf-8")
+            moves = [("tests/test_a.py", "other/test_a.py"), ("web/old/test_b.py", "web/other/test_b.py"),
+                     ("web/tests/test_c.py", "web/other/test_c.py"), ("web/tests/test_d.py", "web/tests/sub/test_d.py")]
+            result = runnersettings.uncollected_moves(root, moves, {config}, {})
+            self.assertEqual(list(result), ["web/other/test_c.py"])
+            self.assertIn(config, result["web/other/test_c.py"])
+
+    def test_negated_vitest_globs_apply_only_to_their_project(self):
+        files = ["src/a.test.ts", "src/b.integration.test.ts"]
+        config = "vite.config.mts"
+        before = vitest("include: ['src/**/*.test.ts']")
+        for patterns in ("'src/**/*.test.ts', '!src/**/*.integration.test.ts'",
+                         "'!src/**/*.integration.test.ts', 'src/**/*.test.ts'"):
+            after = vitest(f"include: [{patterns}]")
+            self.assertIn(files[1], judge({config: (before, after)}, files)[config])
+            self.assertEqual(judge({config: (after, before)}, files), {})
+            projects = vitest("projects: [{ test: { include: [" + patterns + "] } }, "
+                              "{ test: { include: ['src/**/*.integration.test.ts'] } }]")
+            self.assertEqual(judge({config: (before, projects)}, files), {})
+        for patterns in ("'src/**/*.test.ts', '!src/**/*.browser.test.ts'", "'!(dist)/**/*.test.ts'"):
+            self.assertEqual(judge({config: (before, vitest(f"include: [{patterns}]"))}, files), {})
 
     def test_one_more_vitest_project(self):
         project = "{ test: { include: ['src/*.test.ts'] } }"

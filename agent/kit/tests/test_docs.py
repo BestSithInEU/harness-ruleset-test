@@ -82,6 +82,15 @@ class DocsTests(unittest.TestCase):
             "[i](../../issues/new) `![alt](image-url)`\n```ts\nhandlers[event.type](payload)\n```\n"), [])
         self.assertEqual(self.outdated("[a](docs/gone.md \"T\")\n"), ["AGENTS.md:1: the link leads nowhere: docs/gone.md"])
 
+    def test_root_relative_link_keeps_the_base_of_other_links(self):
+        write(self.root, "AGENTS.md", "root")
+        guide = write(self.root, "src/more.md", "more")
+        for text in ("[Root](/AGENTS.md) [More](more.md)", "[More](more.md) [Root](/AGENTS.md)"):
+            self.assertEqual(self.outdated(text, "src/AGENTS.md"), [])
+        guide.rename(self.root / "more.md")
+        self.assertEqual(self.outdated("[Root](/AGENTS.md) [More](more.md)", "src/AGENTS.md"),
+                         ["src/AGENTS.md:1: the link leads nowhere: more.md"])
+
     def test_link_forms(self):
         for name in ("src/app/(auth)/page.tsx", "docs/a.png", "docs/a b.md"):
             write(self.root, name)
@@ -110,6 +119,25 @@ class DocsTests(unittest.TestCase):
         self.assertEqual(self.outdated(text), ["AGENTS.md:1: does not exist any more: legacy.py",
                                                "AGENTS.md:2: does not exist any more: /old"])
 
+    def test_unstaged_deletion_of_a_bare_name(self):
+        script = write(self.root, "build_app.py", "print('build')")
+        self.commit()
+        script.unlink()
+        text = "Run `python build_app.py`"
+        expected = ["AGENTS.md:1: does not exist any more: build_app.py"]
+        self.assertEqual(self.outdated(text), expected)
+        self.commit()
+        self.assertEqual(self.outdated(text), expected)
+
+    @unittest.skipIf(os.name == "nt", "symbolic links need a privilege on Windows")
+    def test_bare_name_of_an_omitted_file_or_a_dangling_link(self):
+        write(self.root, "build_app.py")
+        (self.root / "local.toml").symlink_to("not-here")
+        self.commit()
+        git(self.root, "sparse-checkout", "set", "--no-cone", "/*", "!/build_app.py")
+        self.assertFalse((self.root / "build_app.py").exists())
+        self.assertEqual(self.outdated("`build_app.py` `local.toml`"), [])
+
     def test_package_scripts_and_nested_documents(self):
         write(self.root, "package.json", '{"scripts": {"lint": "x"}}')
         write(self.root, "packages/web/package.json", '{"scripts": {"dev": "x"}}')
@@ -124,6 +152,15 @@ class DocsTests(unittest.TestCase):
         write(self.root, "AGENTS.md", "x")
         self.assertEqual(self.outdated("`src/app.tsx` `src/a.txt` `npm run dev`\n`old/x`\n", "packages/web/AGENTS.md"),
                          ["packages/web/AGENTS.md:2: does not exist any more: old/x"])
+
+    def test_last_package_script_removed(self):
+        text = "Use `npm run build`"
+        self.assertEqual(self.outdated(text), [])  # no package information
+        write(self.root, "package.json", '{"scripts": {"build": "tsc"}}')
+        self.assertEqual(self.outdated(text), [])
+        for manifest in ('{"scripts": {}}', '{}'):
+            write(self.root, "package.json", manifest)
+            self.assertEqual(self.outdated(text), ["AGENTS.md:1: no package.json has a script build"])
 
     def test_history_is_read_once(self):
         with mock.patch.object(docs.fingerprint, "_git", wraps=docs.fingerprint._git) as calls:
@@ -248,6 +285,21 @@ class DocsTests(unittest.TestCase):
         self.assertNotIn("old", docs.folders(self.root))
         self.commit()
         self.assertNotIn("old", docs.folders(self.root))
+
+    def test_sparse_checkout_preserves_custom_documents_and_map(self):
+        self.install()
+        template = ".github/ISSUE_TEMPLATE/agent-task.md"
+        write(self.root, template, "Custom task template\n")
+        write(self.root, "agent/checks.toml", f'[settings]\nbase_ref = "main"\nrequired_docs = ["{template}"]\n')
+        write(self.root, "ARCHITECTURE.md", f"{docs.MAP_START}\n| `docs` | Our guides | |\n{docs.MAP_END}\n")
+        self.commit()
+        git(self.root, "sparse-checkout", "set", "--cone", "agent", "src")
+        self.assertIn(template, docs.fingerprint.sparse_files(self.root))
+        for args in ((), ("--checked", "ARCHITECTURE.md")):
+            self.assertEqual(self.run_main("--write", *args), 3)
+            self.assertFalse((self.root / template).exists())
+            self.assertFalse((self.root / ".docs-checked").exists())
+            self.assertEqual(git(self.root, "status", "--porcelain"), "")
 
     def test_submodule_counts_also_where_it_is_not_fetched(self):
         library = make_repo(self)

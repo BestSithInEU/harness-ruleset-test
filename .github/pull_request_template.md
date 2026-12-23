@@ -22,7 +22,7 @@ Do not write or edit this section by hand. CI reruns the checks either way.
 
 <!--
 "None", or: which protected files (agent/, hooks, workflows, tool settings), and why.
-These need a review by one of `approvers`, then "Re-run failed jobs" in harness-guard.
+These need an approving review by one of `approvers`. harness-guard then runs again.
 -->
 
 ## Prototype code

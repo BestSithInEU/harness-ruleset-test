@@ -3,6 +3,7 @@ import os
 import re
 import sys
 import unittest
+from datetime import date, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -37,6 +38,73 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(evidence.freshness(self.root, self.latest()), "stale")
         write(self.root, "src/a.txt", "one\n")
         self.assertEqual(evidence.freshness(self.root, self.latest()), "fresh")
+
+    def test_approval_expires_after_its_last_local_day(self):
+        git(self.root, "checkout", "-q", "main")
+        name = "tests/test_sum.py"
+        write(self.root, name, "def test_sum(): assert 1 + 1 == 2\n")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "test")
+        git(self.root, "checkout", "-q", "-B", "work")
+        git(self.root, "rm", "-q", name)
+        today = date.today()
+        write(self.root, "agent/tamper-allow.toml",
+              f'[[allow]]\npath="{name}"\nkind="test-file-deleted"\nreason="temporary"\nexpires={today}\n')
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "approved")
+        for tier in ("fast", "full"):
+            record = check.run_tier(self.root, tier)
+            self.assertEqual(record["valid_through"], today.isoformat())
+            self.assertEqual(evidence.freshness(self.root, record), "fresh")
+        self.assertIn("was allowed", evidence.render_markdown(self.root))
+        with mock.patch.object(evidence, "date", wraps=date) as clock:
+            clock.today.return_value = today + timedelta(days=1)
+            for tier in ("fast", "full"):
+                self.assertEqual(evidence.freshness(self.root, self.latest(tier)), "stale")
+            text = evidence.render_markdown(self.root)
+            self.assertIn("expired on", text)
+            self.assertIn(f"tamper FAIL: `{name}`: test-file-deleted", text)
+            self.assertNotIn("was allowed", text)
+
+    def test_review_uses_the_earliest_deadline_and_does_not_expire_daily(self):
+        write(self.root, "agent/checks.toml",
+              '[settings]\nrequired_docs=["README.md", "REVIEW.md"]\ndocs_max_age_days=3\n' + entry("docs"))
+        today = date.today()
+        for name in ("README.md", "REVIEW.md"):
+            write(self.root, name, "Reviewed")
+        write(self.root, ".docs-checked", f"{today} README.md\n{today - timedelta(days=1)} REVIEW.md\n")
+        record = check.run_tier(self.root, "fast")
+        last = today + timedelta(days=2)
+        self.assertEqual(record["valid_through"], last.isoformat())
+        with mock.patch.object(evidence, "date", wraps=date) as clock:
+            clock.today.return_value = last
+            self.assertEqual(evidence.freshness(self.root, record), "fresh")
+            clock.today.return_value += timedelta(days=1)
+            self.assertEqual(evidence.freshness(self.root, record), "stale")
+
+    def test_expiry_during_a_run_cannot_advance_the_base(self):
+        today = date.today()
+        write(self.root, "agent/tamper-allow.toml",
+              '[[allow]]\npath="tests/test_x.py"\nkind="test-file-deleted"\nreason="temporary"\n'
+              f'expires={today}\n')
+        with mock.patch.object(evidence, "date", wraps=date) as clock, \
+                mock.patch.object(fingerprint, "advance_base") as advance:
+            clock.today.side_effect = [today, today + timedelta(days=1)]
+            record = check.run_tier(self.root, "fast")
+        self.assertTrue(record["tree_stable"])
+        self.assertEqual(record["overall"], "unverified")
+        advance.assert_not_called()
+
+    @unittest.skipUnless(os.name == "posix", "POSIX execute bits")
+    def test_committing_a_mode_change_invalidates_a_pass(self):
+        script = write(self.root, "build", "#!/bin/sh\nexit 0\n")
+        script.chmod(0o755)
+        git(self.root, "add", "build")
+        git(self.root, "commit", "-q", "-m", "build")
+        record = check.run_tier(self.root, "fast")
+        script.chmod(0o644)
+        git(self.root, "commit", "-qam", "mode")
+        self.assertEqual(evidence.freshness(self.root, record), "stale")
 
     def test_a_moved_base_makes_a_record_stale(self):
         first = git(self.root, "rev-parse", "HEAD")
@@ -77,7 +145,8 @@ class EvidenceTests(unittest.TestCase):
                 self.assertIsNone(self.latest())
         path.write_bytes(b"\xff")
         self.assertIsNone(self.latest())
-        for change in ({"schema": 2}, {"tier": "full"}, {"results": [1]}, {"overall": None}):
+        for change in ({"schema": 2}, {"tier": "full"}, {"results": [1]}, {"overall": None},
+                       {"results": [{"name": "prove", "status": "pass", "proof": 42}]}):
             with self.subTest(change):
                 evidence.save(self.root, {**good, "tier": "fast"})
                 path.write_text(json.dumps({**good, **change}), encoding="utf-8")

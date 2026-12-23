@@ -276,7 +276,8 @@ def _commands(text: str, powershell: bool) -> Iterator[tuple[str, list[str], lis
                     at = _inner(text, at, inner)
                     word += _UNKNOWN
                 else:
-                    end = _NO_MEANING.match(text, at + 1).end()
+                    plain = _NO_MEANING.match(text, at + 1)
+                    end = plain.end() if plain else at + 1
                     word += text[at:end]
                     at = end
             if at >= size:
@@ -404,7 +405,6 @@ GIT_SECONDS = 5
 MAX_TIPS = 300
 MAX_SEARCHED = 500
 STATE_DAYS = 14
-LOCK_SECONDS = 5
 
 
 def _git(root: Path, *args: str, data: bytes | None = None) -> bytes | None:
@@ -499,7 +499,7 @@ def _fetched(root: Path, before: list[str]) -> list[str]:
     """Commits that came from elsewhere since `before`. What was pushed from here did not."""
     listed = (_git(root, "for-each-ref", "--format=%(objectname) %(refname)", "refs/remotes") or b"").splitlines()
     refs = [(os.fsdecode(ref), tip.decode("ascii")) for tip, _, ref in (line.partition(b" ") for line in listed)]
-    here = set(_git(root, "for-each-ref", "--format=%(objectname)", "refs/heads").split()
+    here = set((_git(root, "for-each-ref", "--format=%(objectname)", "refs/heads") or b"").split()
                + (_git(root, "reflog", "-n", "50", "--format=%H") or b"").split()) if refs else set()
     pushed = {tip for ref, tip in refs if tip not in before and tip.encode("ascii") in here
               and (_git(root, "reflog", "-n1", "--format=%gs", ref) or b"").strip() == b"update by push"}
@@ -592,7 +592,22 @@ class Watch:
         self.state: dict = {}
 
     def __enter__(self) -> Watch:
-        self._lock()
+        # The state is replaced on every write. Keep the lock file in place so
+        # even callers already waiting on its descriptor share the same lock.
+        lock = self.path.with_name(self.path.name + ".lock")
+        self._lock_fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            # Some network folders cannot lock. Better to lose what a command side
+            # by side notes than to do without the guard and to fail every stop.
+            with contextlib.suppress(OSError):
+                self._lock()
+            self._read_state()
+        except BaseException:
+            os.close(self._lock_fd)
+            raise
+        return self
+
+    def _read_state(self) -> None:
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -600,10 +615,9 @@ class Watch:
             self._clear_old()
         self.state = data if isinstance(data, dict) else {}
         for key, kind in (("roots", dict), ("open", dict), ("reported", dict), ("outside", dict),
-                          ("records", dict), ("distrusted", dict), ("unverified", list)):
+                          ("records", dict), ("distrusted", dict), ("unverified", list), ("background_trees", dict)):
             if not isinstance(self.state.get(key), kind):
                 self.state[key] = kind()
-        return self
 
     def __exit__(self, kind: object, *rest: object) -> None:
         try:
@@ -612,9 +626,7 @@ class Watch:
                 temporary.write_text(json.dumps(self.state), encoding="utf-8")
                 os.replace(temporary, self.path)
         finally:
-            if self.locked:
-                with contextlib.suppress(OSError):
-                    self.lock.unlink()
+            os.close(self._lock_fd)
 
     def _clear_old(self) -> None:
         """These lists of files are of no use once their session is over."""
@@ -624,20 +636,21 @@ class Watch:
                     path.unlink()
 
     def _lock(self) -> None:
-        """Hooks of commands that run side by side share the file. A lock that nobody
-        gives back delays one command, and is then taken over."""
-        self.lock = self.path.with_name(self.path.name + ".lock")
-        self.locked = False
-        end = time.monotonic() + LOCK_SECONDS
-        while not self.locked:
+        """The OS releases the lock on close, including when a hook is killed."""
+        if os.name != "nt":
+            import fcntl
+
+            fcntl.flock(self._lock_fd, fcntl.LOCK_EX)
+            return
+
+        import msvcrt
+
+        # LK_LOCK gives up after ten tries. A snapshot can take longer.
+        while True:
             try:
-                os.close(os.open(self.lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-                self.locked = True
-            except FileExistsError:
-                if time.monotonic() > end:
-                    with contextlib.suppress(OSError):
-                        self.lock.unlink()
-                    end = time.monotonic() + LOCK_SECONDS
+                msvcrt.locking(self._lock_fd, msvcrt.LK_NBLCK, 1)
+                return
+            except PermissionError:
                 time.sleep(0.02)
 
     def _changes(self, root: str, now: dict[str, str], again: bool = False) -> dict[str, str]:
@@ -683,6 +696,9 @@ class Watch:
             if quiet:
                 state["records"][root] = record_digest(Path(root))
         state["background"] = bool(state.get("background") or background)
+        if background:
+            for root, before in trees.items():
+                state["background_trees"].setdefault(root, before)
         state["open"][call] = {"check": runs_check, "trees": trees}
 
     def after(self, call: str) -> tuple[dict[str, list[str]], dict[str, str]]:
@@ -697,6 +713,25 @@ class Watch:
                     other.get("check") for other in state["open"].values()):
                 state["distrusted"][root] = digest
         return self._compare(), entry.get("trees") or {}
+
+    def pending_changes(self, known: list[Path]) -> list[Path]:
+        """Work that had no after hook, or that continued past one.
+
+        A background job may outlive this turn. Keep one snapshot per worktree
+        and move it forward at each stop, so a past edit is not counted twice."""
+        ongoing = self.state["background_trees"]
+        snapshots = [ongoing, *(entry.get("trees", {}) for entry in self.state["open"].values())]
+        changed = []
+        for root in known:
+            name = str(root)
+            previous = [trees[name] for trees in snapshots if name in trees]
+            if previous and root.is_dir():
+                now = tree_state(root)
+                if any(before != now for before in previous):
+                    changed.append(root)
+                if name in ongoing:
+                    ongoing[name] = now
+        return changed
 
     def _compare(self, again: bool = False) -> dict[str, list[str]]:
         state = self.state
@@ -740,11 +775,15 @@ def record_digest(root: Path) -> str:
 
 def tree_state(root: Path) -> str:
     """Changes when a file, the commit or the branch does. Cheaper than hashing the tree."""
-    listed = _git(root, "status", "--porcelain=v1", "-z", "--branch", "-uall") or b""
+    listed = _git(root, "status", "--porcelain=v1", "-z", "--branch", "--no-renames", "-uall") or b""
     # Paths start at the top of the repository, which may be above `root`.
     top = os.path.join(os.fsencode(root), (_git(root, "rev-parse", "--show-cdup") or b"").strip())
     total = hashlib.sha256(listed + (_git(root, "rev-parse", "HEAD") or b""))
     for entry in listed.split(b"\0"):
+        # The branch header and the empty field after the last NUL name no
+        # files. Statting the latter would count creation of .agent-state/ as work.
+        if not entry or entry.startswith(b"## "):
+            continue
         with contextlib.suppress(OSError, ValueError):
             info = os.lstat(os.path.join(top, entry[3:]))
             total.update(f"{info.st_size}:{info.st_mtime_ns}\n".encode("ascii"))

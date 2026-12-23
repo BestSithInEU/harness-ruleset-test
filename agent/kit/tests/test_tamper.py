@@ -461,6 +461,44 @@ class Command(unittest.TestCase):
         self.write("src/main.rs", "mod tests;\n")
         self.assertEqual(self.findings(code=0)[0], [])
 
+    def test_same_rust_module_name_in_another_folder(self):
+        self.write("src/lib.rs", "mod billing;\nmod orders;\n")
+        self.write("src/billing.rs", "#[cfg(test)]\nmod tests;\n")
+        self.write("src/billing/tests.rs", "#[test]\nfn tax() { assert_eq!(3 * 2, 6); }\n")
+        self.write("src/orders/mod.rs", "")
+        self.commit()
+        self.write("src/billing.rs", "")
+        self.write("src/orders/mod.rs", "#[cfg(test)]\nmod tests;\n")
+        self.write("src/orders/tests.rs", "#[test]\nfn order() { assert_eq!(3 + 2, 5); }\n")
+        self.assertEqual(self.findings()[0], [("tests-removed", "src/billing.rs")])
+        # The same module can instead be declared in billing/mod.rs.
+        (self.root / "src/billing.rs").unlink()
+        self.write("src/billing/mod.rs", "#[cfg(test)]\nmod tests;\n")
+        self.assertEqual(self.findings(code=0)[0], [])
+
+    def test_rust_module_that_another_crate_root_still_declares(self):
+        self.write("src/lib.rs", "pub mod billing;\n")
+        self.write("src/main.rs", "mod billing;\nfn main() {}\n")
+        self.write("src/billing.rs", "#[test]\nfn tax() { assert_eq!(3 * 2, 6); }\n")
+        self.commit()
+        self.write("src/main.rs", "use app::billing;\nfn main() {}\n")
+        self.assertEqual(self.findings(code=0)[0], [])
+        (self.root / "src/main.rs").unlink()
+        self.assertEqual(self.findings(code=0)[0], [])
+        self.write("src/lib.rs", "// mod billing;\n")
+        self.assertEqual([kind for kind, _ in self.findings()[0]], ["tests-removed"])
+
+    def test_new_protected_test_in_a_custom_language(self):
+        self.write("agent/checks.toml", '[settings]\nbase_ref = "main"\nacceptance_paths = ["acceptance/"]\n'
+                   'test_globs = ["**/*_test.go"]\n' + r"test_definitions = ['^func (Test\w+)\(']" + "\n")
+        self.commit()
+        path = "acceptance/pay_test.go"
+        self.write(path, 'package pay\nimport "testing"\nfunc TestPay(t *testing.T) { t.Log("ok") }\n')
+        self.assertEqual(self.findings(code=0), ([], [("protected-path-changed", path)]))
+        self.commit()
+        self.write(path, "package pay\n")
+        self.assertEqual(self.findings()[0], [("tests-removed", path)])
+
     def test_settings_for_own_tests_and_assertions(self):
         text = (self.root / "agent/checks.toml").read_text(encoding="utf-8")
         self.write("agent/checks.toml", text.replace("[settings]\n", "[settings]\ntest_definitions = ['my_test!\\((\\w+)']\n"
@@ -517,6 +555,124 @@ class Command(unittest.TestCase):
         self.assertEqual(self.findings(code=0), ([], [("config-changed", "web/vitest.config.ts")]))
         self.write("web/vitest.config.ts", narrow.replace("src/", "lib/"))
         self.assertEqual(self.findings()[0], [("config-changed", "web/vitest.config.ts")])
+
+    def test_testpaths_after_a_rename(self):
+        config = "pyproject.toml"
+        self.write(config, '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n')
+        self.write("tests/unit/test_order.py", "def test_order(): assert 9 > 1\n")
+        self.commit()
+        self.git("switch", "-qc", "work")
+        (self.root / "integration").mkdir()
+        (self.root / "tests/test_a.py").rename(self.root / "integration/test_a.py")
+        self.assertEqual(self.findings()[0], [("tests-removed", "integration/test_a.py")])
+        self.write(config, '[tool.pytest.ini_options]\ntestpaths = ["tests/unit"]\n')
+        for state in ("untracked", "staged", "committed"):
+            with self.subTest(state=state):
+                if state == "staged":
+                    self.git("add", "-A")
+                elif state == "committed":
+                    self.commit()
+                self.assertEqual(self.findings()[0], [("config-changed", config)])
+        self.write(config, '[tool.pytest.ini_options]\ntestpaths = ["tests/unit", "integration"]\n')
+        self.assertEqual(self.findings(code=0)[0], [])
+
+    def test_split_under_unchanged_testpaths(self):
+        first = "def test_one(): assert 1 + 1 == 2\n"
+        second = "def test_two(): assert 2 + 2 == 4\n"
+        self.write("pytest.ini", "[pytest]\ntestpaths = tests\n")
+        self.write("tests/test_a.py", first + second)
+        self.commit()
+        self.write("tests/test_a.py", first)
+        self.write("integration/test_b.py", second)
+        self.git("add", "-A")
+        self.assertEqual(self.findings()[0], [("tests-removed", "integration/test_b.py")])
+        self.git("mv", "integration/test_b.py", "tests/test_b.py")
+        self.write("integration/test_new.py", "def test_new(): pass\n")
+        self.assertEqual(self.findings(code=0)[0], [])
+
+    def test_existing_js_include_follows_a_move_within_a_project(self):
+        self.write("web/vitest.config.ts", "export default { test: { include: ['src/**/*.test.ts'] } };\n")
+        self.write("web/src/a.test.ts", "it('a', f);\n")
+        self.commit()
+        self.git("mv", "web/src/a.test.ts", "web/a.test.ts")
+        self.assertEqual(self.findings()[0], [("tests-removed", "web/a.test.ts")])
+        self.git("mv", "web/a.test.ts", "web/src/a.test.ts")
+        self.git("mv", "web", "client")
+        self.assertEqual(self.findings(code=0)[0], [])
+
+    def test_move_to_a_project_with_its_own_settings(self):
+        js = "export default { test: { include: ['src/**/*.test.ts'] } };\n"
+        for config, text, old, new, unseen in (
+            ("pytest.ini", "[pytest]\ntestpaths = tests\n", "tests/test_a.py", "lib/b/tests/test_a.py", "lib/b/old/test_a.py"),
+            ("vitest.config.ts", js, "src/a.test.ts", "lib/b/src/a.test.ts", "lib/b/old/a.test.ts"),
+        ):
+            with self.subTest(config=config):
+                self.write(config, text)
+                if old.endswith(".ts"):
+                    self.write(old, "it('a', () => { expect(1 + 1).toBe(2); });\n")
+                self.commit()
+                (self.root / new).parent.mkdir(parents=True)
+                self.git("mv", old, new)
+                self.assertEqual(self.findings()[0], [("tests-removed", new)])
+                self.write(f"lib/b/{config}", text)
+                self.assertEqual(self.findings(code=0)[0], [])
+                (self.root / unseen).parent.mkdir(parents=True, exist_ok=True)
+                self.git("mv", new, unseen)
+                self.assertEqual(self.findings()[0], [("tests-removed", unseen)])
+                self.git("reset", "-q", "--hard")
+
+    def test_move_to_another_vitest_project_of_the_same_folder(self):
+        unit = "test: { include: ['src/**/*.test.ts'], exclude: ['**/*.browser.test.ts'] }"
+        browser = "test: { include: ['src/**/*.browser.test.ts'] }"
+        old, new = "src/a.test.ts", "src/a.browser.test.ts"
+        self.write(old, "it('a', () => { expect(1 + 1).toBe(2); });\n")
+        self.write("vitest.config.ts", f"export default {{ {unit} }};\n")
+        self.commit()
+        self.git("mv", old, new)
+        self.assertEqual(self.findings()[0], [("tests-removed", new)])
+        self.git("mv", new, old)
+        for name in ("vitest.browser.config.ts", "vitest.config.browser.ts"):
+            with self.subTest(name=name):
+                self.write(name, "export default { test: { reporters: ['dot'] } };\n")
+                self.commit()
+                self.git("mv", old, new)
+                self.assertEqual(self.findings()[0], [("tests-removed", new)])  # does not name it
+                self.git("mv", new, old)
+                self.write(name, f"export default {{ {browser} }};\n")
+                self.commit()
+                self.git("mv", old, new)
+                self.assertEqual(self.findings(code=0)[0], [])
+                self.git("mv", new, old)
+                self.git("rm", "-q", name)
+        self.write("vitest.config.ts", f"export default {{ test: {{ projects: [{{ {unit} }}, {{ {browser} }}] }} }};\n")
+        self.commit()
+        self.git("mv", old, new)
+        self.assertEqual(self.findings(code=0)[0], [])
+
+    def test_testpaths_after_a_split(self):
+        first = "def test_one(): assert 1 + 1 == 2\n"
+        second = "def test_two(): assert 2 + 2 == 4\n"
+        self.write("tests/test_a.py", first + second)
+        self.commit()
+        self.write("tests/test_a.py", first)
+        self.write("pyproject.toml", '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n')
+        self.write("integration/test_b.py", second)
+        self.assertEqual(self.findings()[0], [("config-changed", "pyproject.toml")])
+        self.write("tests/test_a.py", first + second)
+        self.write("integration/test_b.py", "def test_new(): assert 3 + 3 == 6\n")
+        self.git("add", "-A")
+        self.assertEqual(self.findings(code=0)[0], [])
+
+    def test_moved_test_keeps_its_asserting_helper(self):
+        helper = "def matches(value): assert value == 4\n"
+        test = "def test_calc(): matches(2 + 2)\n"
+        self.write("tests/test_a.py", helper + test)
+        self.commit()
+        self.write("tests/test_a.py", helper)
+        self.write("tests/test_b.py", "from test_a import matches\n" + test)
+        self.assertEqual(self.findings(code=0)[0], [])
+        self.write("tests/test_b.py", "def test_calc(): print(2 + 2)\n")
+        self.assertEqual(self.findings()[0], [("assertions-removed", "tests/test_b.py")])
 
     def test_rename_to_a_name_that_is_not_collected_fails(self):
         for name in ("tests/a.py", "tests/test_a.py.txt", "notes/a.txt"):
