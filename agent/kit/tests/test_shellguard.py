@@ -623,6 +623,14 @@ class ShellWork(Repo):
                 (self.tree / "bad").unlink()
                 self.assertEqual(self.stop(active=True), {})
 
+    def test_a_worktree_made_and_changed_by_one_command_is_checked(self):
+        self.git("worktree", "remove", "--force", str(self.tree))  # only the main one is known
+        self.assertEqual(self.run_command("git worktree add -q ../w topic", call="c1"), "")
+        self.assertEqual(self.stop(), {})  # nothing was done there yet
+        self.git("worktree", "remove", "--force", str(self.tree))
+        self.assertEqual(self.run_command("git worktree add -q ../w topic; touch ../w/bad", call="c2"), "")
+        self.assertIn(f"In the worktree {self.tree}", self.stop()["reason"])
+
     def test_first_command_preserves_the_named_worktrees_own_base(self):
         import fingerprint
 

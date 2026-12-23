@@ -612,7 +612,8 @@ Rust's `src/`, are not judged. The presets have it as a check that is switched o
   outside the files, such as a missing tool, run `check --tier fast` by hand once it is fixed.
 - **The stop hook finds other worktrees by what a command names.** It checks the worktree
   where the agent is, and those where it changed files since they last passed: with its edit
-  tools, or with a shell command that ran there or names the folder. A script that changes a
+  tools, or with a shell command that ran there or names the folder. A worktree that one command
+  makes and changes is seen too, unless it also commits there. A script that changes a
   worktree it does not name is not seen. A subagent's own worktree is for its parent to
   check before it merges.
 - **The pre-push hook is a reminder, not a gate.** `git push --no-verify` skips it, and each

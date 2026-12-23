@@ -38,7 +38,7 @@ NOT_RUN = re.compile(
     r"|\b(?:module|type object) '[^'\n]*' has no attribute|\bNameError: name|is not (?:a function|defined)\b"
     r"|\bFileNotFoundError\b|\bENOENT\b"
     r"|Cannot find (?:module|package)|Failed to (?:load|resolve)|error\[E\d+\]|could not compile"
-    r"|\berror (?:TS|CS)\d+|\[build failed\]")
+    r"|\berror (?:TS|CS|MSB|NU)\d+|\[build failed\]")
 
 # Look for a test failure count. Vitest's "Test Files" count and pytest setup
 # errors do not establish that a test failed. A custom runner can print a line

@@ -41,6 +41,7 @@ ROOT = Path(__file__).resolve().parents[2]
 # .agent-state/ stays open: agents keep their task notes there.
 BUILT_IN_PROTECTED = [".agent-state/evidence/", ".agent-state/hook/"]
 
+KNOWN = "known worktrees"  # beside the paths in what the shell guard keeps for a command
 MAX_REASON_CHARS = 1500
 MAX_FIX_CHARS = 200
 MAX_TAIL_LINES = 12
@@ -728,6 +729,8 @@ def _shell_before(data: adapters.HookInput) -> tuple[str, str]:
     for root in watched:
         _remember_base(root)  # the command may edit and commit before the first check
     trees = {str(root): shellguard.tree_state(root) for root in named if _should_check(data, root)}
+    if re.search(r"\bworktree\b", data.command):
+        trees[KNOWN] = "\n".join(map(str, known))  # to tell which ones this command makes
     with contextlib.suppress(Exception), _watch(data.session_id, protected) as watch:
         watch.before(data.call_id, watched, data.background or actions.background,
                      re.search(r"kit[/\\]cli\.py\W+check\b|\bmise\b.*\bcheck", data.command) is not None, trees)
@@ -742,11 +745,24 @@ def _shell_after(data: adapters.HookInput) -> tuple[str, str]:
     protected, _ = _configured_protection(ROOT)
     with _watch(data.session_id, protected) as watch:
         news, trees = watch.after(data.call_id)
+    earlier = trees.pop(KNOWN, None)
+    for root in _known_worktrees() if earlier is not None else []:
+        # Made by this command. Without changes it only shows what was on that branch before.
+        if str(root) not in earlier.split("\n") and _has_changes(root):
+            _note_work(data, root)
     for root, before in trees.items():
         # Edited by a command, so the stop hook has to check there too.
         if Path(root).is_dir() and shellguard.tree_state(Path(root)) != before:
             _note_work(data, Path(root))
     return ("note", _rules_text(news)) if news else ("allow", "")
+
+
+def _has_changes(root: Path) -> bool:
+    import fingerprint
+
+    with contextlib.suppress(Exception):
+        return fingerprint.has_uncommitted_changes(root)
+    return False
 
 
 def _shell_state(session_id: str) -> Path:

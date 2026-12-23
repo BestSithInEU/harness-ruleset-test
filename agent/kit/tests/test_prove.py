@@ -265,6 +265,7 @@ class RunnerResults(unittest.TestCase):
             (1, " Exception during run: Error: Cannot find module './calc'"),
             (1, "./a_test.go:3:27: undefined: nope\nFAIL\tm [build failed]"),
             (1, "Calc.cs(1,1): error CS0103: The name 'calc' does not exist"),
+            (1, "b.csproj : error NU1101: Unable to find package X\nFailed!  - Failed:     1, Passed:     0"),
         ):
             with self.subTest(output=output):
                 self.assertTrue(self.verdict(code, output).startswith("weak proof:"))
